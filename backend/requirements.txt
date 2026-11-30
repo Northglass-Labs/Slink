@@ -9,7 +9,7 @@ apscheduler==3.11.3
 pydantic-settings==2.16.3
 PyJWT==2.15.1               # current security-fixed release; Slink permits HS256 only
 bcrypt>=4.0.0
-httpx==0.28.1            # app uses the stable AsyncClient API
+httpx==0.29.0            # app uses the stable AsyncClient API
 httpcore==1.0.9          # direct dependency for DNS-pinned webhook transport
 python-multipart==0.0.34  # CVE-2024-53981, CVE-2026-24486 fixed; bumped to 0.0.31 for latest fixes
 slowapi==0.1.10            # Rate limiting for brute-force protection on /api/auth/login
