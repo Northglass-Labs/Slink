@@ -45,11 +45,11 @@
     },
     {
       "job": "ci.yml merge-dependabot",
-      "digest": "d060ab0b30b20de2bd2ee81b91a16ecb274ef56ef2fde774c049c7a3bcb61160"
+      "digest": "fb28d1ffd38f32bfbb00482f4b7a75cec949ca2b5eef0e11daf5b7b3d9e09e86"
     },
     {
       "job": "release.yml build-and-publish",
-      "digest": "a4ce9ad87c78cf73fc48589b307e392955351fe249b746d34042c8f295282098"
+      "digest": "760327edc88fecfb0f5e2f6a02ef1a8584451fa6069f5f58b32e5ce981010166"
     },
     {
       "job": "release.yml github-release",

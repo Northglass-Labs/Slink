@@ -95,12 +95,16 @@ different version. Dependabot's pip pull requests edit an `.in` file and compile
 both locks the same way, so CI tests what would ship, and the merge job merges a
 passing patch or minor one ([docs/DELIVERY.md](docs/DELIVERY.md), "What merges by
 itself"). The action pins check has a lock of its own, `scripts/requirements.txt`
-(PyYAML), compiled the same way from `scripts/requirements.in`. `pip-audit` is
-pinned in `requirements-dev.in`; audit the production lock with:
+(PyYAML), compiled the same way from `scripts/requirements.in`, and so does
+the auditor: `scripts/requirements-audit.txt`, from
+`scripts/requirements-audit.in` (pip-audit). CI and the daily audit run
+pip-audit in an environment of its own, before anything else is installed, and
+the merge job merges neither lock. Audit the production lock the same way:
 
 ```bash
-cd backend
-pip-audit --strict --disable-pip --require-hashes -r requirements.txt
+python -m venv .venv/audit
+.venv/audit/bin/pip install --require-hashes --only-binary :all: -r scripts/requirements-audit.txt
+.venv/audit/bin/pip-audit --strict --disable-pip --require-hashes -r backend/requirements.txt
 ```
 
 ### Database migrations

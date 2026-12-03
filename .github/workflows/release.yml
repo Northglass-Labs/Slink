@@ -102,11 +102,11 @@ jobs:
       - name: Scan the amd64 image
         env:
           IMAGE: localhost:5000/slink-${{ matrix.name }}@${{ steps.build.outputs.digest }}
-        run: docker run --rm --network host aquasec/trivy:0.70.0@sha256:be1190afcb28352bfddc4ddeb71470835d16462af68d310f9f4bca710961a41e image --platform linux/amd64 --image-src remote --exit-code 1 --ignore-unfixed --severity CRITICAL,HIGH "$IMAGE"
+        run: docker run --rm --network host aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 image --platform linux/amd64 --image-src remote --exit-code 1 --ignore-unfixed --severity CRITICAL,HIGH "$IMAGE"
       - name: Scan the arm64 image
         env:
           IMAGE: localhost:5000/slink-${{ matrix.name }}@${{ steps.build.outputs.digest }}
-        run: docker run --rm --network host aquasec/trivy:0.70.0@sha256:be1190afcb28352bfddc4ddeb71470835d16462af68d310f9f4bca710961a41e image --platform linux/arm64 --image-src remote --exit-code 1 --ignore-unfixed --severity CRITICAL,HIGH "$IMAGE"
+        run: docker run --rm --network host aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 image --platform linux/arm64 --image-src remote --exit-code 1 --ignore-unfixed --severity CRITICAL,HIGH "$IMAGE"
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:

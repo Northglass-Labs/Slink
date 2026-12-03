@@ -16,7 +16,7 @@ push to `main`. A newer push to a pull request stops its older run; a run on
 
 | Job | What it checks |
 |---|---|
-| Backend | Installs the development hash lock (wheels only), then pytest with 65% coverage against PostgreSQL 16, Ruff, Bandit, `pip check`, and pip-audit on the production lock |
+| Backend | pip-audit on the production lock, from a lock and an environment of its own, before anything else is installed; then the development hash lock (wheels only), pytest with 65% coverage against PostgreSQL 16, Ruff, Bandit and `pip check` |
 | Frontend | `npm ci --ignore-scripts`, build, lint, tests, and the npm audit gate |
 | Production container builds | Builds the API image |
 | Deployment manifests | Renders Kustomize and Helm, and checks they fail closed; builds the frontend image |
@@ -102,8 +102,9 @@ anyone who can push a `v*.*.*` tag can publish images:
 ### What Dependabot proposes
 
 `.github/dependabot.yml` covers every ecosystem that ships: npm (`/frontend`),
-pip (`/backend`, and `/scripts` for the pins check's own lock), the two
-Dockerfiles, Compose, and GitHub Actions. It
+pip (`/backend`, and `/scripts` for the pins check's and the auditor's own
+locks), the two Dockerfiles, Compose, GitHub Actions, and the images the
+workflows and manifests run (`/.github/images`, below). It
 proposes daily, grouped, and only versions published at least **three days**
 earlier, so a bad or malicious publish has time to be caught and withdrawn.
 **Security updates** are a repository setting and do not wait.
@@ -162,8 +163,9 @@ tree CI passed, and the daily audit runs on `main` the next morning.
 
 | Update | Why it waits | What to do |
 |---|---|---|
-| pip (`/scripts`) | The pins check's own lock: it runs in the job that checks every workflow | Review the PyYAML change; merge |
+| pip (`/scripts`) | The scripts' own locks: the pins check's runs in the job that checks every workflow, and the auditor's decides what an advisory is | Review the PyYAML or pip-audit change; merge |
 | Dockerfile or Compose images | CI builds the images but never runs them, and Compose is not tested at all | Review; run the Audit workflow on the branch (Actions, "Run workflow") to scan the images; merge |
+| The images the workflows and manifests run (`/.github/images`) | CI fails it until every workflow and manifest names the proposed tag and digest ("Images the workflows run", below) | Read the release notes; move each reference; re-pin the release job; merge |
 | GitHub Actions | The merge job runs the pull request's own copy of the workflow | Review the action's changes; the Action pins job checks the new tag and its advisories |
 | Labelled `daily-run` | It moves the build toolchain, what that runs, an indirect package (npm or Python), or a file beside its package files | The maintainers' daily maintenance run, or a person, reviews the lock diff and merges |
 | Majors, below 1.0, maintainers changed, description cut short | Each needs reading | Review and merge |
@@ -171,6 +173,35 @@ tree CI passed, and the daily audit runs on `main` the next morning.
 When the merge job's summary says `main` moved since the checks ran, comment
 `@dependabot rebase` on the pull request: Dependabot rebases by itself only
 on a conflict, and the rebase runs CI again.
+
+### Images the workflows run
+
+Some images are named where Dependabot cannot read them: Trivy and BuildKit
+(the release and the daily audit), the release's own registry (a service
+there), Helm (CI's chart check) and PostgreSQL (CI's service and
+`deploy/k8s`). `.github/images/Dockerfile`, which nothing builds, names each
+with its tag and digest, and Dependabot's docker entry for that directory
+proposes each new release, and each new digest of a moving tag such as
+`registry:3`, daily after the cooldown. A test
+(`backend/tests/test_workflows.py`) holds every image a workflow or a
+`deploy/` manifest pins by tag and digest to that file, and fails when the
+file names one nothing runs. So the proposal fails CI until a person, or the
+daily maintenance run, moves every reference to it: read the release notes,
+edit the workflows and manifests, and re-pin the release job from
+`python scripts/workflow_pins.py --print`, since it is pinned whole.
+PostgreSQL's majors are held: CI tests 16, which the Kubernetes manifest
+ships, and a new major moves both in one reviewed change.
+
+Why Dependabot, not a check in the daily audit or a monthly bump by hand: a
+check of its own would have to read each registry's tags, know each tag's
+scheme (`v0.35.1`, `3`, `16-alpine`) and notice a moving tag's new digest,
+which is what Dependabot's docker updater already does for the Dockerfiles,
+and it would turn the audit red for an ordinary release without proposing
+the change. A monthly bump depends on someone remembering it and leaves a
+rebuilt digest, often a security fix, waiting for up to a month. Dependabot's
+pull request carries the release notes and the new digest the day the
+cooldown ends; the test makes sure it cannot merge until the workflows
+follow.
 
 ## Audits
 
@@ -184,9 +215,14 @@ on a conflict, and the rebase runs CI again.
   npm is asked with an empty cache of its own (a restored cache could report
   a re-rated advisory at its old severity), and a missing or unreadable
   report fails.
-- **Python**: pip-audit, pinned in `backend/requirements-dev.in`, audits the
-  production lock (`backend/requirements.txt`) with hashes; any advisory
-  fails.
+- **Python**: pip-audit audits the production lock (`backend/requirements.txt`)
+  with hashes; any advisory fails. It has a lock of its own,
+  `scripts/requirements-audit.txt` (from `scripts/requirements-audit.in`),
+  which the merge job never merges, and runs in an environment of its own,
+  built and run before the job installs the development lock: no package
+  that merged itself has run in the job by then, to load in the auditor's
+  interpreter or plant what it loads. It reads each lock as a requirement
+  file (`--disable-pip -r`) and installs nothing it audits.
 
 ### Every day
 
@@ -194,8 +230,9 @@ on a conflict, and the rebase runs CI again.
 
 - the npm audit with `--strict`: any advisory fails, unless
   `frontend/audit-accepted.json` accepts it (below);
-- pip-audit on every compiled Python lock: the API's, the development
-  tools', and the pins check's;
+- pip-audit, in its own environment, on every compiled Python lock: the
+  API's, the development tools', the pins check's and its own, with nothing
+  it audits installed;
 - both production images, on amd64 and arm64: the release's own build and
   scan steps (a test holds them the same), so a fixable critical or high
   finding fails it, and nothing is published.
@@ -340,7 +377,9 @@ test one version and the image ship another.
 The action pins check installs a lock of its own, `scripts/requirements.txt`
 (PyYAML, from `scripts/requirements.in`), compiled the same way. The merge
 job never merges it: the job that checks every workflow runs nothing that
-merged itself.
+merged itself. pip-audit has one too, `scripts/requirements-audit.txt` (from
+`scripts/requirements-audit.in`), installed in an environment of its own
+("Audits"), and the merge job never merges it either.
 
 ## Install scripts
 
@@ -357,11 +396,13 @@ fails CI, for a person to decide.
 
 ## Known gaps
 
-- **A Python update that merged itself runs in CI's and the audit's Python**
-  from then on, beside pip-audit, as npm's test tools run in CI. A malicious
-  release that outlasts the three-day cooldown could hide itself there; the
+- **A Python update that merged itself runs in CI's Python** from then on
+  (pytest, Ruff, Bandit), as npm's test tools run in CI. A malicious release
+  that outlasts the three-day cooldown could tamper with those runs; the
   release review of the dependency diff is the line it does not cross by
-  itself.
+  itself. pip-audit is out of its reach: it has its own lock and
+  environment, CI runs it before the development lock is installed, and the
+  daily audit installs nothing it audits.
 - **The Python locks are for Linux**, where CI, Dependabot and the images
   run. They install on macOS on Apple silicon too; on Windows, use WSL or the
   containers.

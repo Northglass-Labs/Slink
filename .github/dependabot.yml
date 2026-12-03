@@ -46,7 +46,7 @@ updates:
         patterns: ["pytest", "pytest-*"]
         update-types: ["minor", "patch"]
       checks:
-        patterns: ["ruff", "bandit", "pip-audit"]
+        patterns: ["ruff", "bandit"]
         update-types: ["minor", "patch"]
       backend-minor-patch:
         patterns: ["*"]
@@ -55,9 +55,11 @@ updates:
         patterns: ["*"]
         update-types: ["major"]
 
-  # The pins check's own lock (scripts/requirements.txt, PyYAML). Proposed
-  # like the rest, but the merge job never merges it: it runs in the job that
-  # checks every workflow, so a person reviews each update.
+  # The scripts' own locks: the pins check's (scripts/requirements.txt,
+  # PyYAML) and the auditor's (scripts/requirements-audit.txt, pip-audit).
+  # Proposed like the rest, but the merge job never merges them: one runs in
+  # the job that checks every workflow and the other decides what an advisory
+  # is, so a person reviews each update.
   - package-ecosystem: pip
     directory: /scripts
     schedule:
@@ -168,6 +170,26 @@ updates:
     ignore:
       - dependency-name: python
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  # The images the workflows and the Kubernetes manifests run where Dependabot
+  # cannot read them (a service, a builder option, a `docker run`, a
+  # StatefulSet): Trivy, BuildKit, the release's registry, Helm and
+  # PostgreSQL, named in .github/images/Dockerfile with their tags and digests. A test
+  # fails each proposal until every workflow and manifest names the same, so a
+  # person moves them (re-pinning the release job) after review; the merge
+  # job never merges it.
+  - package-ecosystem: docker
+    directory: /.github/images
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 3
+    open-pull-requests-limit: 5
+    # CI tests PostgreSQL 16, which the Kubernetes manifest ships; a new major
+    # moves with both in one reviewed change. Digest refreshes still come.
+    ignore:
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: docker-compose
     directory: /

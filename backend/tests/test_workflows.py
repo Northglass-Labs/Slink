@@ -273,23 +273,37 @@ def test_the_frontend_installs_without_install_scripts_and_audits_after_its_test
             assert candidate.get("working-directory") == "frontend"
 
 
-def test_the_backend_audits_what_ships_with_the_pinned_pip_audit(flows):
+# pip-audit in an environment of its own, from its own lock, reading the requirement files alone.
+AUDITOR_ENV = (
+    'python -m venv "$RUNNER_TEMP/pip-audit-env"\n'
+    '"$RUNNER_TEMP/pip-audit-env/bin/pip" install --require-hashes --only-binary :all: -r scripts/requirements-audit.txt'
+)
+AUDITOR = '"$RUNNER_TEMP/pip-audit-env/bin/pip-audit" --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r {}'
+
+
+def test_the_backend_audits_what_ships_with_a_pip_audit_of_its_own(flows):
+    # The #79 review: pip-audit ran in the interpreter the development lock installs into, so a development package
+    # that merged itself could load there (a .pth file runs at every start) and hide an advisory. The auditor has its
+    # own lock (scripts/requirements-audit.txt, which the merge job never merges) and its own environment, and reads
+    # the requirement files alone (--disable-pip -r). Both come before the development lock is installed: a package
+    # that had run in this job (in pytest, say) could plant what a later interpreter loads, such as a sitecustomize.py
+    # in the base Python a venv starts from, so nothing of the development lock has run when the audit does.
     job = job_of(flows, "ci.yml", "backend")
-    runs = [candidate.get("run") for candidate in job["steps"] if "run" in candidate]
+    steps = [candidate for candidate in job["steps"] if "run" in candidate]
+    runs = [candidate["run"].strip() for candidate in steps]
     install = "pip install --require-hashes --only-binary :all: -r requirements-dev.txt"
-    assert install in runs
-    audit = (
-        'pip-audit --strict --disable-pip --require-hashes --progress-spinner off '
-        '--cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.txt'
-    )
-    assert audit in runs
-    assert runs.index(audit) > runs.index(install)
-    # pip-audit is the development lock's, at an exact version, never the version an action installs that day.
+    audit = AUDITOR.format("requirements.txt")
+    assert runs.index(AUDITOR_ENV) < runs.index(audit) < runs.index(install)
+    assert steps[runs.index(AUDITOR_ENV)].get("working-directory") is None
+    assert steps[runs.index(audit)].get("working-directory") == "backend"
+    assert [run for run in runs if "pip-audit" in run and run not in (AUDITOR_ENV, audit)] == []
     assert not any(str(candidate.get("uses", "")).startswith("pypa/gh-action-pip-audit@") for candidate in job["steps"])
-    assert re.search(r"^pip-audit==\d+\.\d+\.\d+\b", (ROOT / "backend" / "requirements-dev.in").read_text(), re.M)
-    assert re.search(r"^pip-audit==\d+\.\d+\.\d+ \\$", (ROOT / "backend" / "requirements-dev.txt").read_text(), re.M)
     setup = next(candidate for candidate in job["steps"] if str(candidate.get("uses", "")).startswith("actions/setup-python@"))
-    assert setup["with"]["cache-dependency-path"].split() == ["backend/requirements.txt", "backend/requirements-dev.txt"]
+    assert setup["with"]["cache-dependency-path"].split() == [
+        "backend/requirements.txt",
+        "backend/requirements-dev.txt",
+        "scripts/requirements-audit.txt",
+    ]
 
 
 def test_the_action_tags_job_asks_github_about_each_actions_tag_with_a_read_only_token(flows):
@@ -314,8 +328,8 @@ def test_the_action_tags_job_asks_github_about_each_actions_tag_with_a_read_only
 def test_the_merge_job_is_for_dependabots_frontend_npm_and_backend_pip_updates_into_main_only(flows):
     # A pull_request run uses the pull request's own copy of this workflow, so an Actions update would run the
     # fetch-metadata it proposes, with the write token. The branches that may merge are allowed, rather than others
-    # excluded, so a kind of branch nobody thought of waits for review too: the pins check's own lock
-    # (dependabot/pip/scripts/) among them.
+    # excluded, so a kind of branch nobody thought of waits for review too: the scripts' own locks, the pins check's
+    # and the auditor's (dependabot/pip/scripts/), among them.
     assert folded(merge_job(flows)["if"]) == [
         "github.event_name == 'pull_request'",
         "github.event.pull_request.user.login == 'dependabot[bot]'",
@@ -805,6 +819,73 @@ def test_fails_and_merges_nothing_when_a_python_lock_or_the_tested_merge_cannot_
     assert python_check(extra={COMMIT: None}).startswith("failed")
 
 
+
+@requires_jq
+@pytest.mark.parametrize("separator", ["\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_fails_on_a_line_break_jq_does_not_split_on_but_pips_reader_does(python_check, separator):
+    # The #79 review: jq splits the lock on newlines alone, while pip reads it with splitlines(), which also breaks
+    # on these. "idna==3.11<sep>evil==1.0" is one pin to this check and two requirements to pip.
+    shipped, development = python_locks()
+    for line in ("idna==3.11 \\", "    # via pydantic"):
+        assert line in shipped
+        hidden = shipped.replace(line, line.replace(" \\", "") + separator + "evil==1.0" + (" \\" if line.endswith("\\") else ""), 1)
+        assert python_check.between((shipped, development), (hidden, development)).startswith("failed"), (repr(separator), line)
+
+
+@requires_jq
+def test_fails_on_an_index_option_at_the_top_of_a_lock(python_check):
+    shipped, development = python_locks()
+    for option in ("--index-url https://example.test/simple", "--extra-index-url https://example.test/simple", "-i https://example.test/simple"):
+        assert python_check.between((shipped, development), (option + "\n" + shipped, development)).startswith("failed"), option
+
+
+@requires_jq
+def test_reads_pin_and_note_names_as_pip_normalises_them(python_check):
+    # A pin renamed in its letter case or separators alone has not moved, and a note naming its requirer in any case
+    # or with other separators still puts it in that requirer's tree.
+    renamed = {**SHIPPED, "pydantic-core": pin("2.41.5", "pydantic")}
+    del renamed["pydantic-core"]
+    renamed["Pydantic_Core"] = pin("2.41.5", "Pydantic")
+    assert python_check(renamed) == "held=\n"
+    capitalised = {**SHIPPED, "fastapi": pin("0.165.1", "-r requirements.in"), "pydantic": pin("2.12.6", "FastAPI", "Pydantic.Settings")}
+    assert python_check(capitalised) == "held=\n"
+
+
+@requires_jq
+def test_keeps_a_notes_continuation_to_its_own_pin(python_check):
+    shipped, development = python_locks()
+    # A continuation line with no "# via" above it in the same pin's note is no note at all.
+    stray = shipped.replace("    # via pydantic\n", "    # via pydantic\n    #   httpx\n", 1)
+    assert stray != shipped
+    assert python_check.between((shipped, development), (stray, development)).startswith("failed")
+    # A multi-line note ends at the next pin: its names are not carried to it.
+    tree = {**SHIPPED, "starlette": pin("1.10.1", "-r requirements.in", "fastapi")}
+    assert python_check(tree) == "held=\n"
+
+
+@requires_jq
+def test_counts_a_dependency_declared_on_only_one_side_as_declared(python_check):
+    # Added to requirements.in (declared after, not before), or taken out of it (declared before, not after): either
+    # way the .in files declared it, so its own move is not an indirect one.
+    shipped, development = python_locks()
+    added = {**SHIPPED, "idna": pin("3.12", "-r requirements.in", "anyio", "httpx")}
+    assert python_check(added) == "held=\n"
+    declared_before = {**SHIPPED, "idna": pin("3.11", "-r requirements.in", "anyio", "httpx")}
+    dropped = {**SHIPPED, "idna": pin("3.12", "anyio", "httpx")}
+    assert python_check.between(python_locks(declared_before), python_locks(dropped)) == "held=\n"
+
+
+@requires_jq
+def test_a_reordered_hash_list_is_no_move(python_check):
+    shipped, development = python_locks()
+    lines = shipped.splitlines(keepends=True)
+    start = next(index for index, line in enumerate(lines) if line.startswith("idna=="))
+    hashes = [lines[start + 1].replace(" \\", "").rstrip("\n"), lines[start + 2].rstrip("\n")]
+    reordered = lines[: start + 1] + [hashes[1] + " \\\n", hashes[0] + "\n"] + lines[start + 3 :]
+    assert "".join(reordered) != shipped
+    assert python_check.between((shipped, development), ("".join(reordered), development)) == "held=\n"
+
+
 @requires_jq
 def test_reads_this_repositorys_own_python_locks(python_check):
     real = ((ROOT / "backend" / "requirements.txt").read_text(), (ROOT / "backend" / "requirements-dev.txt").read_text())
@@ -820,9 +901,16 @@ def test_reads_this_repositorys_own_python_locks(python_check):
     assert python_check.between(real, bumped("idna", "99.0.0")) == "held=idna (indirect)\n"
     tools = re.compile(r"^pytest==\S+ \\$", re.M)
     assert python_check.between(real, (real[0], tools.sub("pytest==99.0.0 \\\\", real[1]))) == "held=\n"
+    # pip-compile writes what it calls unsafe (pip, setuptools) last, under a comment of its own; an update of one that
+    # nothing declares is indirect. The development lock has none since pip-audit left it for a lock of its own, so the
+    # auditor's section stands in.
+    audit = (ROOT / "scripts" / "requirements-audit.txt").read_text()
+    section = audit[audit.index("# The following packages are considered to be unsafe in a requirements file:"):]
     unsafe = re.compile(r"^pip==\S+ \\$", re.M)
-    assert unsafe.search(real[1])
-    assert python_check.between(real, (real[0], unsafe.sub("pip==99.0.0 \\\\", real[1]))) == "held=pip (indirect)\n"
+    assert unsafe.search(section)
+    with_pip = (real[0], real[1] + "\n" + section)
+    assert python_check.between(with_pip, with_pip) == "held=\n"
+    assert python_check.between(with_pip, (real[0], unsafe.sub("pip==99.0.0 \\\\", with_pip[1]))) == "held=pip (indirect)\n"
 
 
 @requires_jq
@@ -988,11 +1076,16 @@ def test_the_audit_checks_each_ecosystem_that_ships_strictly(flows):
     assert set(jobs) == {"npm", "python", "images"}
     npm = [candidate.get("run") for candidate in jobs["npm"]["steps"] if "run" in candidate]
     assert npm == ["npm ci --ignore-scripts", "npm run audit -- --strict"]
-    python = [(candidate.get("working-directory"), candidate.get("run")) for candidate in jobs["python"]["steps"] if "run" in candidate]
-    assert python[0] == ("backend", "pip install --require-hashes --only-binary :all: -r requirements-dev.txt")
-    audit = 'pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r {}'
-    # Each compiled lock: what the API image ships, the development tools, and the pins check's own.
-    assert python[1:] == [("backend", audit.format("requirements.txt")), ("backend", audit.format("requirements-dev.txt")), ("scripts", audit.format("requirements.txt"))]
+    python = [(candidate.get("working-directory"), candidate.get("run").strip()) for candidate in jobs["python"]["steps"] if "run" in candidate]
+    # The auditor in its own environment, nothing installed from the locks it reads; then each compiled lock: what the
+    # API image ships, the development tools, the pins check's own, and the auditor's.
+    assert python == [
+        (None, AUDITOR_ENV),
+        ("backend", AUDITOR.format("requirements.txt")),
+        ("backend", AUDITOR.format("requirements-dev.txt")),
+        ("scripts", AUDITOR.format("requirements.txt")),
+        ("scripts", AUDITOR.format("requirements-audit.txt")),
+    ]
 
 
 def test_the_audit_scans_both_published_images_as_a_release_does(flows):
@@ -1067,7 +1160,9 @@ def test_the_release_publishes_the_digest_it_scanned_on_both_platforms_from_one_
     assert found and all(found), [scan.get("run") for scan in scans]
     assert [match["platform"] for match in found] == given["platforms"].split(",")
     assert len({match["image"] for match in found}) == 1
-    assert tuple(int(part) for part in found[0]["version"].split(".")) >= (0, 70, 0)
+    # 0.72.0 at least: 0.70.0 had GHSA-mcj4-mphf-j9ff (high: a crafted database could fake a pass, fixed in 0.71.1),
+    # GHSA-q3fv-x8vg-qqm4 and GHSA-8rc5-4fr6-64pw.
+    assert tuple(int(part) for part in found[0]["version"].split(".")) >= (0, 72, 0), found[0]["version"]
     for scan in scans:
         assert scan["env"] == {"IMAGE": SCANNED}
     [login] = [candidate for candidate in steps if uses(candidate, "docker/login-action")]
@@ -1152,6 +1247,7 @@ def update_for(dependabot, ecosystem, directory):
 
 def test_dependabot_covers_every_ecosystem_that_ships(dependabot):
     assert sorted((entry["package-ecosystem"], entry["directory"]) for entry in dependabot) == [
+        ("docker", "/.github/images"),
         ("docker", "/backend"),
         ("docker", "/frontend"),
         ("docker-compose", "/"),
@@ -1222,6 +1318,61 @@ def test_dependabot_keeps_the_holds_ci_depends_on(dependabot):
     assert update_for(dependabot, "docker", "/backend")["ignore"] == [
         {"dependency-name": "python", "update-types": ["version-update:semver-major", "version-update:semver-minor"]}
     ]
+    # CI tests PostgreSQL 16, which the Kubernetes manifest ships: a new major moves with both in one reviewed change.
+    assert update_for(dependabot, "docker", "/.github/images")["ignore"] == [
+        {"dependency-name": "postgres", "update-types": ["version-update:semver-major"]}
+    ]
+
+
+# Any image named with a tag and a digest: a service, a builder option, a `docker run`, a manifest's container.
+PINNED_IMAGE = re.compile(r"(?<![\w./@:-])(?P<name>[a-z0-9][a-z0-9._/-]*):(?P<tag>[A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}")
+
+
+def watched_images():
+    """The images .github/images/Dockerfile names, by name: what Dependabot's docker entry for it proposes updates to."""
+    found = {}
+    for line in (ROOT / ".github" / "images" / "Dockerfile").read_text().splitlines():
+        if line == "" or line.startswith("#"):
+            continue
+        parts = line.split()
+        assert len(parts) == 4 and parts[0] == "FROM" and parts[2] == "AS", line
+        match = PINNED_IMAGE.fullmatch(parts[1])
+        assert match and match["name"] not in found, line
+        found[match["name"]] = parts[1]
+    return found
+
+
+def test_every_image_a_workflow_or_manifest_runs_is_one_dependabot_watches(dependabot):
+    # The reviewers' residual: Dependabot reads a Dockerfile's FROM lines, not an image a workflow names as a service,
+    # a builder option or in `docker run` (Trivy, BuildKit, the release's registry, CI's Helm and PostgreSQL), nor one a
+    # Kubernetes manifest runs, so those pins would never move. .github/images/Dockerfile names each, and nothing
+    # builds it; Dependabot proposes each new tag and digest there daily, and this fails that pull request until every
+    # workflow and manifest names the same, which a person moves after review (re-pinning the release job).
+    assert update_for(dependabot, "docker", "/.github/images")["schedule"] == {"interval": "daily"}
+    watched = watched_images()
+    used = set()
+    paths = [*(ROOT / ".github" / "workflows").glob("*.yml"), *(ROOT / "deploy").rglob("*.yaml"), *(ROOT / "deploy").rglob("*.yml")]
+    for path in sorted(paths):
+        for match in PINNED_IMAGE.finditer(path.read_text()):
+            used.add(match["name"])
+            assert watched.get(match["name"]) == match.group(0), (path.relative_to(ROOT).as_posix(), match.group(0))
+    # Nothing named there that nothing runs, so a stale line cannot pass for a watched pin.
+    assert sorted(watched) == sorted(used) == ["alpine/helm", "aquasec/trivy", "moby/buildkit", "postgres", "registry"]
+
+
+@pytest.mark.parametrize(
+    "text, names",
+    [
+        ("image: registry:3@sha256:" + "a" * 64, ["registry"]),
+        ("image=moby/buildkit:v0.35.1@sha256:" + "b" * 64, ["moby/buildkit"]),
+        ("docker run --rm --network host aquasec/trivy:0.77.0@sha256:" + "c" * 64 + " image", ["aquasec/trivy"]),
+        ("image: postgres:16-alpine@sha256:" + "d" * 64, ["postgres"]),
+        ("uses: actions/checkout@" + "e" * 40 + " # v7.0.1", []),
+        ("SOURCE: localhost:5000/slink-${{ matrix.name }}@${{ steps.build.outputs.digest }}", []),
+    ],
+)
+def test_reads_an_image_pinned_by_tag_and_digest_wherever_a_workflow_names_it(text, names):
+    assert [match["name"] for match in PINNED_IMAGE.finditer(text)] == names
 
 
 def test_actions_updates_come_grouped_and_wait_for_review(dependabot):

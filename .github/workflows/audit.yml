@@ -52,19 +52,22 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: |
-            backend/requirements.txt
-            backend/requirements-dev.txt
-      # pip-audit is the development lock's, at an exact version, installed
-      # from wheels only.
+          cache-dependency-path: scripts/requirements-audit.txt
+      # pip-audit in an environment of its own, from its own lock, which the
+      # merge job never merges; it reads each lock as a requirement file, and
+      # nothing it audits is installed.
+      - name: Install pip-audit in an environment of its own
+        run: |
+          python -m venv "$RUNNER_TEMP/pip-audit-env"
+          "$RUNNER_TEMP/pip-audit-env/bin/pip" install --require-hashes --only-binary :all: -r scripts/requirements-audit.txt
       - working-directory: backend
-        run: 'pip install --require-hashes --only-binary :all: -r requirements-dev.txt'
+        run: '"$RUNNER_TEMP/pip-audit-env/bin/pip-audit" --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.txt'
       - working-directory: backend
-        run: pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.txt
-      - working-directory: backend
-        run: pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements-dev.txt
+        run: '"$RUNNER_TEMP/pip-audit-env/bin/pip-audit" --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements-dev.txt'
       - working-directory: scripts
-        run: pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.txt
+        run: '"$RUNNER_TEMP/pip-audit-env/bin/pip-audit" --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.txt'
+      - working-directory: scripts
+        run: '"$RUNNER_TEMP/pip-audit-env/bin/pip-audit" --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements-audit.txt'
 
   # The release's own steps up to its last scan (release.yml; a test holds the
   # two the same): both platforms of one uncached build, in a registry of the
@@ -125,8 +128,8 @@ jobs:
       - name: Scan the amd64 image
         env:
           IMAGE: localhost:5000/slink-${{ matrix.name }}@${{ steps.build.outputs.digest }}
-        run: docker run --rm --network host aquasec/trivy:0.70.0@sha256:be1190afcb28352bfddc4ddeb71470835d16462af68d310f9f4bca710961a41e image --platform linux/amd64 --image-src remote --exit-code 1 --ignore-unfixed --severity CRITICAL,HIGH "$IMAGE"
+        run: docker run --rm --network host aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 image --platform linux/amd64 --image-src remote --exit-code 1 --ignore-unfixed --severity CRITICAL,HIGH "$IMAGE"
       - name: Scan the arm64 image
         env:
           IMAGE: localhost:5000/slink-${{ matrix.name }}@${{ steps.build.outputs.digest }}
-        run: docker run --rm --network host aquasec/trivy:0.70.0@sha256:be1190afcb28352bfddc4ddeb71470835d16462af68d310f9f4bca710961a41e image --platform linux/arm64 --image-src remote --exit-code 1 --ignore-unfixed --severity CRITICAL,HIGH "$IMAGE"
+        run: docker run --rm --network host aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 image --platform linux/arm64 --image-src remote --exit-code 1 --ignore-unfixed --severity CRITICAL,HIGH "$IMAGE"

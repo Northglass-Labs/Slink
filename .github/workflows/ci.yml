@@ -59,6 +59,24 @@ jobs:
           cache-dependency-path: |
             backend/requirements.txt
             backend/requirements-dev.txt
+            scripts/requirements-audit.txt
+      # pip-audit in an environment of its own, from its own lock, which the
+      # merge job never merges, and before the development lock is installed:
+      # nothing of that lock has run in this job yet, so a package that merged
+      # itself cannot load in the auditor's interpreter (a .pth file runs at
+      # every start) or plant what one loads (a sitecustomize.py in the Python
+      # the environment starts from) to hide an advisory.
+      - name: Install pip-audit in an environment of its own
+        run: |
+          python -m venv "$RUNNER_TEMP/pip-audit-env"
+          "$RUNNER_TEMP/pip-audit-env/bin/pip" install --require-hashes --only-binary :all: -r scripts/requirements-audit.txt
+      # What ships is the production lock, which the image installs: any
+      # advisory in it fails. The auditor reads the requirement file alone, and
+      # its cache is this run's own, so no advisory read on another day is
+      # reused.
+      - name: Audit production Python dependencies
+        working-directory: backend
+        run: '"$RUNNER_TEMP/pip-audit-env/bin/pip-audit" --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.txt'
       # Wheels only: nothing of a package runs when it is installed.
       - name: Install dependencies
         working-directory: backend
@@ -74,13 +92,6 @@ jobs:
         run: bandit -q -r app -ll
       - name: Verify dependency consistency
         run: pip check
-      # What ships is the production lock, which the image installs: any
-      # advisory in it fails. pip-audit is the development lock's, at an exact
-      # version, and its cache is this run's own, so no advisory read on
-      # another day is reused.
-      - name: Audit production Python dependencies
-        working-directory: backend
-        run: pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.txt
 
   frontend:
     name: Frontend (Node from .nvmrc)
@@ -514,9 +525,10 @@ jobs:
       # Nothing of a package runs when it is installed: CI, the audit and the
       # image install wheels only, and the action pins job installs a lock of
       # its own, which this job never merges. A lock line that is not a pin, a
-      # hash or a note (an environment marker, an index option), a lock that
-      # pins nothing, or a commit or lock that cannot be read fails the step,
-      # and the merge with it.
+      # hash or a note (an environment marker, an index option), a line with a
+      # break pip's splitlines() splits on and jq does not (\r mid-line, \v, \f,
+      # \x1c to \x1e, \x85, U+2028, U+2029), a lock that pins nothing, or a
+      # commit or lock that cannot be read fails the step, and the merge with it.
       - name: Find indirect Python updates, which the daily run takes
         id: python
         if: startsWith(github.head_ref, 'dependabot/pip/backend/')
@@ -546,7 +558,9 @@ jobs:
             def pins:
               if type != "string" then error("a lock could not be read") else . end
               | reduce (split("\n")[] | sub("\r$"; "")) as $line ({pins: {}, at: null, note: false};
-                  if ($line | test("^[A-Za-z0-9]")) then
+                  if ($line | test("[\r\u000b\u000c\u001c-\u001e\u0085\u2028\u2029]")) then
+                    error("a line that splitlines() reads as two: \($line | shown)")
+                  elif ($line | test("^[A-Za-z0-9]")) then
                     (($line | capture("^(?<name>[A-Za-z0-9][A-Za-z0-9._-]*)==(?<version>[A-Za-z0-9.!+_-]+)( \\\\)?$"))
                       // error("not a pin: \($line | shown)")) as $pin
                     | ($pin.name | normal) as $name
