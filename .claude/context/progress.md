@@ -101,9 +101,16 @@ Bring the repository onto the automation baseline, on branch
   limit) is asked once more without it. The online check then passed
   locally without a token: every tag is its pinned commit, no advisories.
 
+- A self-review found that a `uses` the checker could not read as text
+  (empty, a list, a mapping) stopped it with a bare error; it is now refused
+  by name (test first).
+- CI on GitHub at `addc71c`: every job passed (backend, frontend, images,
+  manifests, secret scan, action pins); the merge job skipped, as it should
+  for a pull request Dependabot did not open.
+
 ## Next
 
-- Get CI green on GitHub for the fix.
+- Review, then merge pull request #70 (a maintainer's call).
 - After it merges: comment `@dependabot rebase` on the open Dependabot pull
   requests so they run the new CI; Dependabot may also replace the frontend
   group with the new smaller groups.
