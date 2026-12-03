@@ -273,21 +273,29 @@ def test_the_frontend_installs_without_install_scripts_and_audits_after_its_test
             assert candidate.get("working-directory") == "frontend"
 
 
-def test_the_backend_audits_what_ships_with_the_pinned_pip_audit(flows):
+# pip-audit in an environment of its own, from its own lock, reading the requirement files alone.
+AUDITOR_ENV = (
+    'python -m venv "$RUNNER_TEMP/pip-audit-env"\n'
+    '"$RUNNER_TEMP/pip-audit-env/bin/pip" install --require-hashes --only-binary :all: -r scripts/requirements-audit.txt'
+)
+AUDITOR = '"$RUNNER_TEMP/pip-audit-env/bin/pip-audit" --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r {}'
+
+
+def test_the_backend_audits_what_ships_with_a_pip_audit_of_its_own(flows):
+    # The #79 review: pip-audit ran in the interpreter the development lock installs into, so a development package
+    # that merged itself could load there (a .pth file runs at every start) and hide an advisory. The auditor has its
+    # own lock (scripts/requirements-audit.txt, which the merge job never merges) and its own environment, and reads
+    # the requirement files alone (--disable-pip -r); nothing of the development lock runs in it.
     job = job_of(flows, "ci.yml", "backend")
-    runs = [candidate.get("run") for candidate in job["steps"] if "run" in candidate]
+    steps = [candidate for candidate in job["steps"] if "run" in candidate]
+    runs = [candidate["run"].strip() for candidate in steps]
     install = "pip install --require-hashes --only-binary :all: -r requirements-dev.txt"
-    assert install in runs
-    audit = (
-        'pip-audit --strict --disable-pip --require-hashes --progress-spinner off '
-        '--cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.txt'
-    )
-    assert audit in runs
-    assert runs.index(audit) > runs.index(install)
-    # pip-audit is the development lock's, at an exact version, never the version an action installs that day.
+    audit = AUDITOR.format("requirements.txt")
+    assert runs.index(install) < runs.index(AUDITOR_ENV) < runs.index(audit)
+    assert steps[runs.index(AUDITOR_ENV)].get("working-directory") is None
+    assert steps[runs.index(audit)].get("working-directory") == "backend"
+    assert [run for run in runs if "pip-audit" in run and run not in (AUDITOR_ENV, audit)] == []
     assert not any(str(candidate.get("uses", "")).startswith("pypa/gh-action-pip-audit@") for candidate in job["steps"])
-    assert re.search(r"^pip-audit==\d+\.\d+\.\d+\b", (ROOT / "backend" / "requirements-dev.in").read_text(), re.M)
-    assert re.search(r"^pip-audit==\d+\.\d+\.\d+ \\$", (ROOT / "backend" / "requirements-dev.txt").read_text(), re.M)
     setup = next(candidate for candidate in job["steps"] if str(candidate.get("uses", "")).startswith("actions/setup-python@"))
     assert setup["with"]["cache-dependency-path"].split() == ["backend/requirements.txt", "backend/requirements-dev.txt"]
 
@@ -1055,11 +1063,16 @@ def test_the_audit_checks_each_ecosystem_that_ships_strictly(flows):
     assert set(jobs) == {"npm", "python", "images"}
     npm = [candidate.get("run") for candidate in jobs["npm"]["steps"] if "run" in candidate]
     assert npm == ["npm ci --ignore-scripts", "npm run audit -- --strict"]
-    python = [(candidate.get("working-directory"), candidate.get("run")) for candidate in jobs["python"]["steps"] if "run" in candidate]
-    assert python[0] == ("backend", "pip install --require-hashes --only-binary :all: -r requirements-dev.txt")
-    audit = 'pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r {}'
-    # Each compiled lock: what the API image ships, the development tools, and the pins check's own.
-    assert python[1:] == [("backend", audit.format("requirements.txt")), ("backend", audit.format("requirements-dev.txt")), ("scripts", audit.format("requirements.txt"))]
+    python = [(candidate.get("working-directory"), candidate.get("run").strip()) for candidate in jobs["python"]["steps"] if "run" in candidate]
+    # The auditor in its own environment, nothing installed from the locks it reads; then each compiled lock: what the
+    # API image ships, the development tools, the pins check's own, and the auditor's.
+    assert python == [
+        (None, AUDITOR_ENV),
+        ("backend", AUDITOR.format("requirements.txt")),
+        ("backend", AUDITOR.format("requirements-dev.txt")),
+        ("scripts", AUDITOR.format("requirements.txt")),
+        ("scripts", AUDITOR.format("requirements-audit.txt")),
+    ]
 
 
 def test_the_audit_scans_both_published_images_as_a_release_does(flows):
