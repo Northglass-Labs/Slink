@@ -1067,7 +1067,9 @@ def test_the_release_publishes_the_digest_it_scanned_on_both_platforms_from_one_
     assert found and all(found), [scan.get("run") for scan in scans]
     assert [match["platform"] for match in found] == given["platforms"].split(",")
     assert len({match["image"] for match in found}) == 1
-    assert tuple(int(part) for part in found[0]["version"].split(".")) >= (0, 70, 0)
+    # 0.72.0 at least: 0.70.0 had GHSA-mcj4-mphf-j9ff (high: a crafted database could fake a pass, fixed in 0.71.1),
+    # GHSA-q3fv-x8vg-qqm4 and GHSA-8rc5-4fr6-64pw.
+    assert tuple(int(part) for part in found[0]["version"].split(".")) >= (0, 72, 0), found[0]["version"]
     for scan in scans:
         assert scan["env"] == {"IMAGE": SCANNED}
     [login] = [candidate for candidate in steps if uses(candidate, "docker/login-action")]
