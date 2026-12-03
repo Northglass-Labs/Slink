@@ -267,10 +267,20 @@ def test_ci_stops_a_superseded_run_only_on_a_pull_request(flows):
 
 def test_the_frontend_installs_without_install_scripts_and_audits_after_its_tests(flows):
     runs = [candidate.get("run") for candidate in job_of(flows, "ci.yml", "frontend")["steps"] if "run" in candidate]
-    assert runs == ["npm ci --ignore-scripts", "npm run build", "npm run lint", "npm test", "npm run audit"]
+    assert runs == ["npm ci --ignore-scripts", "node scripts/commands.mjs", "npm run build", "npm run lint", "npm test", "npm run audit"]
     for candidate in job_of(flows, "ci.yml", "frontend")["steps"]:
         if "run" in candidate:
             assert candidate.get("working-directory") == "frontend"
+
+
+def test_the_commands_check_runs_with_node_right_after_the_install_and_before_npm_runs_anything(flows):
+    # The bypass review of the command checks: npm starts every script through `sh` on a PATH with node_modules/.bin
+    # first, so a package installing `sh` blanked the check when it ran inside `npm test`, and the check passed. So CI
+    # runs it with node, as its own step, before npm or npx runs anything.
+    runs = [candidate["run"].strip() for candidate in job_of(flows, "ci.yml", "frontend")["steps"] if "run" in candidate]
+    install = runs.index("npm ci --ignore-scripts")
+    assert runs[install + 1] == "node scripts/commands.mjs"
+    assert [run for run in runs[:install] if re.search(r"(^|[\s;&|(])(npm|npx)(\s|$)", run)] == []
 
 
 # pip-audit in an environment of its own, from its own lock, reading the requirement files alone.
@@ -602,6 +612,28 @@ def test_names_each_toolchain_package_that_moved_at_any_depth(toolchain):
     del without["node_modules/@rolldown/binding-linux-x64-gnu"]
     assert toolchain(without) == "toolchain=@rolldown/binding-linux-x64-gnu\n"
     assert toolchain({**BEFORE, "node_modules/recharts/node_modules/esbuild": at("0.28.0")}) == "toolchain=esbuild\n"
+
+
+@requires_jq
+def test_holds_an_update_that_adds_or_changes_a_command(toolchain):
+    # The bypass review of the merge jobs: npm links each package's `bin` into node_modules/.bin, first on PATH for every
+    # npm script, so a vitest patch whose only change is `bin: { node: "shim.sh" }` runs in Node's place in the build,
+    # with no install script, and it merged. A person reads what an update installs as a command (CI's command check
+    # names the dangerous ones).
+    shim = {**BEFORE, "node_modules/vitest": at("5.1.3", dependencies={"vite": "^8.0.0", "tinyexec": "^1.0.0"}, bin={"node": "shim.sh"})}
+    assert toolchain(shim) == "toolchain=vitest (a new or changed command)\n"
+    # At any depth, and an indirect package's, held for both.
+    assert toolchain({**BEFORE, "node_modules/cross-spawn": at("7.0.7", bin={"sh": "x.sh"})}) == (
+        "toolchain=cross-spawn (a new or changed command), cross-spawn (indirect)\n"
+    )
+    # A command that points somewhere new is a new command.
+    eslint = {**BEFORE, "node_modules/eslint": at("10.15.0", dependencies={"cross-spawn": "^7.0.6"}, bin={"eslint": "bin/eslint.js"})}
+    moved = {**eslint, "node_modules/eslint": at("10.16.0", dependencies={"cross-spawn": "^7.0.6"}, bin={"eslint": "bin/other.js"})}
+    assert toolchain.between(lock(eslint), lock(moved)) == "toolchain=eslint (a new or changed command)\n"
+    # The same command from one version to the next, or one removed, installs nothing new.
+    same = {**eslint, "node_modules/eslint": at("10.16.0", dependencies={"cross-spawn": "^7.0.6"}, bin={"eslint": "bin/eslint.js"})}
+    assert toolchain.between(lock(eslint), lock(same)) == "toolchain=\n"
+    assert toolchain.between(lock(eslint), lock(BEFORE)) == "toolchain=\n"
 
 
 @requires_jq
@@ -1030,14 +1062,15 @@ def test_says_plainly_in_the_summary_what_happened(flows, tmp_path):
         f"Merged {url} at {UPDATE['HEAD_SHA']}. Nothing is released by a merge: the next release tag ships it (docs/DELIVERY.md)."
     )
     assert summary(MERGE="skipped", TOOLCHAIN="vite", LABELLED="success") == (
-        f"Left for the daily run: {url} moves vite: the build toolchain, what it runs, or an indirect update, "
+        f"Left for the daily run: {url} moves vite: the build toolchain, what it runs, a new or changed command, or an indirect update, "
         "none of which this job merges. It is labelled daily-run."
     )
     assert summary(MERGE="skipped", TOOLCHAIN="vite", LABELLED="failure").endswith("Labelling it daily-run failed (failure): label it by hand.")
     assert summary(MERGE="skipped", METADATA="failure") == f"Left for review: {url}. Its update type could not be read (failure)."
     assert summary(MERGE="skipped", BELOW_ONE="failure") == f"Left for review: {url}. Its updated dependencies could not be read (failure)."
     assert summary(MERGE="skipped", TOOLCHAIN_STEP="failure") == (
-        f"Left for review: {url}. Whether it moves the build toolchain, what that runs, or an indirect dependency could not be read (failure)."
+        f"Left for review: {url}. Whether it moves the build toolchain, what that runs, a new or changed command, or an indirect dependency "
+        "could not be read (failure)."
     )
     assert summary(MERGE="skipped", HELD="drizzle-orm 0.45.4 to 0.46.0") == (
         f"Left for review: {url} updates drizzle-orm 0.45.4 to 0.46.0. Below 1.0 a minor update may break (npm's ^ treats it "
