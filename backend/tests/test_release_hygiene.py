@@ -16,9 +16,64 @@ def read(path: str) -> str:
     return (ROOT / path).read_text()
 
 
-def test_internal_agent_instruction_files_are_not_in_public_tree():
-    assert not (ROOT / "AGENTS.md").exists()
-    assert not (ROOT / "CLAUDE.md").exists()
+# What the public agent and delivery docs must never hold: a home directory or
+# other local path, a personal mail address, or a private network address.
+PRIVATE_DETAIL = re.compile(
+    r"/Users/|/home/[a-z]|~/|[A-Za-z]:\\Users|"
+    r"[\w.+-]+@(?:gmail|googlemail|icloud|me|mac|outlook|hotmail|live|yahoo|proton|protonmail)\.\w+|"
+    r"\b192\.168\.\d|\b10\.\d+\.\d+\.\d+|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|\.ts\.net\b|"
+    r"\.local\b(?![.-])",
+    re.IGNORECASE,
+)
+
+
+def public_docs():
+    return [
+        ROOT / "AGENTS.md",
+        ROOT / "CLAUDE.md",
+        ROOT / ".claude/context/progress.md",
+        ROOT / "docs/DELIVERY.md",
+        *sorted((ROOT / "docs/adr").glob("*.md")),
+    ]
+
+
+def test_agent_instructions_delivery_doc_and_progress_record_are_in_the_tree():
+    # AGENTS.md is the cross-agent and contributor source; CLAUDE.md only imports it.
+    assert (ROOT / "AGENTS.md").is_file()
+    assert "@AGENTS.md" in read("CLAUDE.md").splitlines()
+    assert (ROOT / "docs/DELIVERY.md").is_file()
+    assert (ROOT / ".claude/context/progress.md").is_file()
+    assert list((ROOT / "docs/adr").glob("0001-*.md"))
+    gitignore = read(".gitignore").splitlines()
+    # The rest of .claude/context/ stays local; the progress record is tracked.
+    assert ".claude/context/" not in gitignore
+    assert ".claude/context/*" in gitignore
+    assert "!.claude/context/progress.md" in gitignore
+
+
+def test_public_agent_and_delivery_docs_hold_no_private_details():
+    for path in public_docs():
+        found = PRIVATE_DETAIL.search(path.read_text())
+        assert found is None, f"{path.relative_to(ROOT)}: {found.group(0) if found else ''}"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "see /Users/someone/Projects/x",
+        "mail someone@gmail.com",
+        "ssh 192.168.0.10",
+        "host dev.tail1234.ts.net",
+        "files in ~/Projects",
+        "the box at 100.101.102.103",
+    ],
+)
+def test_the_private_detail_check_finds_what_it_is_for(text):
+    assert PRIVATE_DETAIL.search(text)
+
+
+def test_the_private_detail_check_passes_the_projects_public_contact():
+    assert PRIVATE_DETAIL.search("hello@northglass.io, https://github.com/Northglass-Labs/Slink") is None
 
 
 def test_sensitive_runtime_outputs_and_local_environments_are_ignored():
@@ -76,6 +131,72 @@ def test_production_python_dependencies_exclude_test_tools():
     assert "--hash=sha256:" in development_lock
     assert "--require-hashes -r requirements.lock" in read("backend/Dockerfile")
     assert "--require-hashes -r requirements-dev.lock" in read("backend/Dockerfile")
+
+
+LOCK_COMMAND = "#    uv pip compile --universal --python-version 3.12 --generate-hashes {source} -o {lock}"
+
+
+def locked_versions(lock_name):
+    """Each package a hash lock pins: its normalized name, with every (version, marker) it is pinned at."""
+    found = {}
+    for line in read(f"backend/{lock_name}").splitlines():
+        match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?==(\S+?)(?:\s*;\s*(.*?))?\s*\\$", line)
+        if match:
+            name = re.sub(r"[-_.]+", "-", match.group(1)).lower()
+            found.setdefault(name, []).append((match.group(2), match.group(3) or ""))
+    return found
+
+
+def declared(source_name):
+    from packaging.requirements import Requirement
+
+    requirements = []
+    for line in read(f"backend/{source_name}").splitlines():
+        text = line.split("#", 1)[0].strip()
+        if text and not text.startswith("-r "):
+            requirements.append(Requirement(text))
+    return requirements
+
+
+@pytest.mark.parametrize(
+    "source, lock_name, sources",
+    [
+        ("requirements.txt", "requirements.lock", ["requirements.txt"]),
+        ("requirements-dev.txt", "requirements-dev.lock", ["requirements.txt", "requirements-dev.txt"]),
+    ],
+)
+def test_each_hash_lock_satisfies_what_its_requirements_declare(source, lock_name, sources):
+    # CI and the images install the locks, never requirements*.txt. Dependabot's pip
+    # updates edit requirements*.txt alone, so a lock that no longer satisfies them
+    # ships versions nobody declared (2026-11: FastAPI 0.135.2 shipped against a
+    # declared 0.165.0). Regenerate the locks (CONTRIBUTING.md, "Dependency locks").
+    assert read(f"backend/{lock_name}").splitlines()[1] == LOCK_COMMAND.format(source=source, lock=lock_name)
+    pinned = locked_versions(lock_name)
+    unsatisfied = []
+    for source_name in sources:
+        for requirement in declared(source_name):
+            name = re.sub(r"[-_.]+", "-", requirement.name).lower()
+            versions = pinned.get(name, [])
+            if not versions or not all(requirement.specifier.contains(version, prereleases=True) for version, _ in versions):
+                unsatisfied.append(f"{requirement} (locked: {', '.join(version for version, _ in versions) or 'nothing'})")
+    assert unsatisfied == [], f"{lock_name} does not satisfy {', '.join(sources)}: {'; '.join(unsatisfied)}"
+
+
+def test_the_development_lock_pins_what_production_ships():
+    # CI tests with the development lock and the image ships the production lock:
+    # a package pinned differently would be tested at one version and shipped at another.
+    production = locked_versions("requirements.lock")
+    development = locked_versions("requirements-dev.lock")
+    different = {name: (versions, development.get(name)) for name, versions in production.items() if development.get(name) != versions}
+    assert different == {}
+
+
+def test_the_frontend_image_installs_without_install_scripts():
+    # Only fsevents, a macOS file watcher, declares an install script
+    # (frontend/package.json "installScripts"); the build needs none.
+    frontend = read("frontend/Dockerfile")
+    assert "RUN npm ci --ignore-scripts\n" in frontend
+    assert not re.search(r"^RUN npm ci\s*$", frontend, re.M)
 
 
 def test_compose_production_resets_dev_ports_and_forces_production_mode():
@@ -220,8 +341,8 @@ def test_ci_scans_git_history_and_current_tree_with_verified_tool():
     assert "kind: PersistentVolumeClaim" in workflow
     assert "automountServiceAccountToken: false" in workflow
     assert "type: RuntimeDefault" in workflow
-    assert "npm audit" in workflow
-    assert "gh-action-pip-audit" in workflow
+    assert "npm run audit" in workflow
+    assert "pip-audit --strict --disable-pip --require-hashes" in workflow
     assert "ruff check app tests" in workflow
     assert "bandit -q -r app -ll" in workflow
     assert "--cov-fail-under=65" in workflow
