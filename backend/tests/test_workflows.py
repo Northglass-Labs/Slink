@@ -120,15 +120,9 @@ def test_every_workflow_reads_the_repository_and_no_more_by_default(flows):
         assert workflow.value.get("permissions") == {"contents": "read"}, name
 
 
-def test_only_the_merge_job_writes_in_the_workflows_a_pull_request_or_a_schedule_starts(flows):
-    for name in ("ci.yml", "audit.yml"):
-        for job_name, job in flows[name].value["jobs"].items():
-            permissions = job.get("permissions") or {}
-            writes = {key: value for key, value in permissions.items() if value == "write"}
-            if (name, job_name) == ("ci.yml", "merge-dependabot"):
-                assert permissions == {"contents": "write", "pull-requests": "write"}
-            else:
-                assert writes == {}, (name, job_name)
+def triggers(workflow):
+    on = workflow.value.get("on")
+    return [on] if isinstance(on, str) else list(on) if isinstance(on, (list, dict)) else []
 
 
 def strings_in(value):
@@ -141,16 +135,43 @@ def strings_in(value):
     return []
 
 
-def test_name_no_secret_in_the_workflows_a_pull_request_or_a_schedule_starts(flows):
-    # The `secrets` context in any expression, however YAML wrote it (escapes are decoded by then), in any letter
-    # case; and no job hands its caller's secrets on. The secret-scan job's own id, `secrets`, is no expression.
-    for name in ("ci.yml", "audit.yml"):
-        for text in strings_in(flows[name].value):
+def test_every_workflow_is_started_only_by_triggers_these_rules_know(flows):
+    # Every rule below selects workflows by what starts them, so a new workflow is held to them by its triggers.
+    known = {"pull_request", "push", "schedule", "workflow_dispatch"}
+    for name, workflow in flows.items():
+        assert set(triggers(workflow)) <= known, (name, triggers(workflow))
+
+
+def test_every_job_that_can_write_or_see_a_secret_is_pinned_whole_whatever_starts_it(wp, flows):
+    # The round-2 review: a new workflow on push or a schedule published with its own token. A job whose token can
+    # write, or that can see a secret, in any workflow, is privileged and pinned whole; today these.
+    privileged = {f"{workflow.name} {name}" for workflow, name, _ in wp.privileged_jobs(list(flows.values()))}
+    assert privileged == {
+        "ci.yml merge-dependabot",
+        "release.yml verify-source",
+        "release.yml build-and-publish",
+        "release.yml github-release",
+    }
+    pins = wp.read_pins(ROOT)
+    assert privileged <= set(pins.jobs)
+    assert wp.job_pin_problems(list(flows.values()), pins) == []
+
+
+def test_what_a_pull_request_starts_names_no_secret_and_writes_only_through_the_merge_job(flows):
+    # A pull_request run executes the pull request's own code. The `secrets` context in any expression, however YAML
+    # wrote it, in any letter case, and an environment, are refused there; the one job that writes is the merge job,
+    # held to Dependabot's own pull requests (its `if`) and pinned whole.
+    started = {name: workflow for name, workflow in flows.items() if "pull_request" in triggers(workflow)}
+    assert started, "no workflow a pull request starts?"
+    for name, workflow in started.items():
+        for text in strings_in(workflow.value):
             for expression in re.findall(r"\$\{\{(.*?)\}\}", text, re.S):
                 assert not re.search(r"secrets", expression, re.I), (name, expression)
-        for job_name, job in flows[name].value["jobs"].items():
-            assert "secrets" not in job, (name, job_name)
-            assert not any("secrets" in step for step in job.get("steps", [])), (name, job_name)
+        for job_name, job in workflow.value["jobs"].items():
+            assert "secrets" not in job and "environment" not in job, (name, job_name)
+            permissions = job.get("permissions", workflow.value.get("permissions"))
+            writes = permissions == "write-all" or (isinstance(permissions, dict) and "write" in permissions.values())
+            assert writes == ((name, job_name) == ("ci.yml", "merge-dependabot")), (name, job_name)
 
 
 def test_check_out_without_keeping_the_token(flows):
@@ -592,6 +613,9 @@ def test_the_image_build_runs_only_packages_the_merge_job_holds(flows):
     assert not [specifier for specifier in imported if specifier == "vitest" or specifier.startswith("vitest/")]
     vitest_config = (ROOT / "frontend" / "vitest.config.ts").read_text()
     assert "from 'vitest/config'" in vitest_config and "./vite.config" in vitest_config
+    # Both configs are type-checked; the image's build context holds vite.config.ts alone.
+    node_config = json.loads((ROOT / "frontend" / "tsconfig.node.json").read_text())
+    assert set(node_config["include"]) == {"vite.config.ts", "vitest.config.ts"}
 
 
 def test_labels_a_held_update_daily_run_with_the_jobs_own_token(flows, tmp_path):

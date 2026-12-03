@@ -236,10 +236,75 @@ def test_every_locked_package_carries_its_hashes(lock_name):
     assert unhashed_entries(read(f"backend/{lock_name}")) == []
 
 
-def test_the_dockerfiles_mount_no_secret_or_ssh_agent():
-    # The #70 review passed the release's token into the image build with RUN --mount=type=secret.
-    for dockerfile in ("backend/Dockerfile", "frontend/Dockerfile"):
-        assert not re.search(r"--mount=[^\n]*type=(?:secret|ssh)", read(dockerfile)), dockerfile
+def dockerfile_instructions(text):
+    """A Dockerfile's instructions, each on one line: continuation lines joined at the escape character, `\\` or the
+    one a leading `# escape=` directive names, and comment lines inside an instruction dropped, as BuildKit reads it."""
+    escape = "\\"
+    for line in text.splitlines():
+        directive = re.match(r"^#\s*escape\s*=\s*(\S)\s*$", line, re.I)
+        if directive:
+            escape = directive.group(1)
+            continue
+        if line.strip() and not line.lstrip().startswith("#"):
+            break
+    instructions, current = [], ""
+    for line in text.splitlines():
+        if current and line.lstrip().startswith("#"):
+            continue
+        stripped = line.rstrip()
+        if stripped.endswith(escape):
+            current += stripped[: -len(escape)] + " "
+            continue
+        current += line
+        if current.strip():
+            instructions.append(current.strip())
+        current = ""
+    if current.strip():
+        instructions.append(current.strip())
+    return instructions
+
+
+# A mount of a secret or of the SSH agent, in any letter case: BuildKit lowercases mount keys and types.
+SECRET_MOUNT = re.compile(r"--mount[=\s]\S*?\btype=(?:secret|ssh)\b", re.I)
+
+
+def build_files():
+    """Every Dockerfile, Containerfile and *.Dockerfile the repository tracks."""
+    listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, text=True, check=False)
+    names = [name for name in listed.stdout.split("\0") if name] if listed.returncode == 0 and listed.stdout else [
+        path.relative_to(ROOT).as_posix() for path in ROOT.rglob("*") if path.is_file() and "node_modules" not in path.parts
+    ]
+    return [ROOT / name for name in names if re.search(r"(?:^|/)(?:Dockerfile|Containerfile)(?:\.[^/]*)?$|\.Dockerfile$", name)]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "FROM x\nRUN --mount=type=secret,id=t cat /run/secrets/t\n",
+        "FROM x\nRUN --mount=type=Secret,id=t cat /run/secrets/t\n",
+        "FROM x\nRUN --MOUNT=TYPE=SECRET,ID=t cat /run/secrets/t\n",
+        "FROM x\nRUN --mount=id=t,type=secret cat /run/secrets/t\n",
+        "FROM x\nRUN --mount=type=SSH git clone x\n",
+        "FROM x\nRUN \\\n  --mount=type=secret,id=t \\\n  cat /run/secrets/t\n",
+        "FROM x\nRUN \\\n  # a comment inside\n  --mount=type=secret,id=t cat\n",
+        "# escape=`\nFROM x\nRUN `\n  --mount=type=secret,id=t cat\n",
+    ],
+)
+def test_the_mount_check_finds_a_secret_or_ssh_mount_however_it_is_written(text):
+    assert any(SECRET_MOUNT.search(instruction) for instruction in dockerfile_instructions(text)), dockerfile_instructions(text)
+
+
+def test_the_mount_check_passes_a_cache_mount():
+    assert not any(SECRET_MOUNT.search(i) for i in dockerfile_instructions("FROM x\nRUN --mount=type=cache,target=/root/.npm npm ci\n"))
+
+
+def test_no_build_file_mounts_a_secret_or_an_ssh_agent():
+    # The #70 review passed the release's token into the image build with RUN --mount=type=Secret.
+    files = build_files()
+    assert {path.relative_to(ROOT).as_posix() for path in files} >= {"backend/Dockerfile", "frontend/Dockerfile"}
+    for path in files:
+        found = [i for i in dockerfile_instructions(path.read_text()) if SECRET_MOUNT.search(i)]
+        assert found == [], path
 
 
 def test_the_development_lock_pins_what_production_ships():

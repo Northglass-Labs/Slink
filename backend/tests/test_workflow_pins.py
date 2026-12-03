@@ -646,6 +646,115 @@ def test_prints_every_pin_only_while_no_rule_is_broken(wp):
     assert problems and jobs == {}
 
 
+# --- #70 review, round 2: a token that can write is privileged ---------------------
+
+WRITE_JOB = "on:\n  push:\n    branches: [main]\n{top}jobs:\n  a:\n    runs-on: x\n    timeout-minutes: 5\n{job}    steps:\n      - run: echo hi\n"
+
+
+@pytest.mark.parametrize(
+    "top, job, writes",
+    [
+        ("permissions:\n  contents: read\n", "    permissions:\n      packages: write\n", True),
+        ("permissions:\n  contents: write\n", "", True),
+        ("permissions: write-all\n", "", True),
+        ("permissions:\n  id-token: write\n", "", True),
+        ("", "", True),  # no permissions anywhere: the repository's default could be write
+        ("permissions:\n  contents: write\n", "    permissions:\n      contents: read\n", False),
+        ("permissions: read-all\n", "", False),
+        ("permissions:\n  contents: read\n", "", False),
+        ("permissions: {}\n", "", False),
+        ("", "    permissions:\n      contents: read\n", False),
+    ],
+)
+def test_a_job_whose_token_can_write_is_privileged_and_pinned_whole(wp, top, job, writes):
+    # The round-2 review: a new nightly workflow published with its own `github.token`, which needs no secret.
+    workflow = wp.read_workflow("nightly.yml", WRITE_JOB.format(top=top, job=job))
+    assert workflow.problems == []
+    privileged = [name for _, name, _ in wp.privileged_jobs([workflow])]
+    assert privileged == (["a"] if writes else []), (top, job)
+    problems = wp.workflow_problems([workflow], secret_pins(wp, [workflow]))
+    assert any("nightly.yml a" in problem and "not pinned" in problem for problem in problems) == writes, problems
+
+
+def test_a_digest_covers_the_workflows_env_and_defaults(wp):
+    # Dropping either from the digested keys would let a change to it through unpinned.
+    text = PUBLISH.replace("permissions:\n  contents: read\njobs:", "permissions:\n  contents: read\nenv:\n  A: one\ndefaults:\n  run:\n    shell: bash\njobs:")
+    base = wp.job_digest(wp.read_workflow("release.yml", text), "publish")
+    assert wp.job_digest(wp.read_workflow("release.yml", text.replace("A: one", "A: two")), "publish") != base
+    assert wp.job_digest(wp.read_workflow("release.yml", text.replace("shell: bash", "shell: sh")), "publish") != base
+
+
+@pytest.mark.parametrize("top", ["env:\n  T: ${{ secrets.T }}\n", "defaults:\n  run:\n    working-directory: ${{ secrets.DIR }}\n"])
+def test_a_workflows_env_or_defaults_naming_secrets_makes_every_job_privileged(wp, top):
+    text = "on: push\npermissions:\n  contents: read\n" + top + "jobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo hi\n"
+    workflow = wp.read_workflow("ci.yml", text)
+    assert [name for _, name, _ in wp.secret_jobs([workflow])] == ["a"]
+    assert [name for _, name, _ in wp.privileged_jobs([workflow])] == ["a"]
+
+
+BUILD = (
+    "on: push\npermissions:\n  contents: read\njobs:\n  a:\n    runs-on: x\n{strategy}    steps:\n"
+    f"      - uses: docker/build-push-action@{SHA} # v7.4.0\n        with:\n{{given}}"
+)
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        "          target: production\n",  # no context: the build action falls back to the Git context
+        "          context: '{{defaultContext}}'\n",
+        "          context: '{{defaultContext}}:frontend'\n",
+        "          context: https://github.com/someone/else.git#main\n",
+        "          context: git@github.com:someone/else.git\n",
+        "          context: github.com/someone/else\n",
+        "          context: ../outside\n",
+        "          context: /abs/path\n",
+        "          context: frontend\n          github-token: ${{ github.token }}\n",
+        "          context: frontend\n          GITHUB-TOKEN: x\n",
+        "          context: frontend\n          SECRETS: x\n",
+        "          context: frontend\n          Build-Args: x\n",
+    ],
+)
+def test_the_image_build_takes_an_explicit_path_context_and_no_token(wp, given):
+    workflow = wp.read_workflow("ci.yml", BUILD.format(strategy="", given=given))
+    assert workflow.problems == []
+    problems = wp.build_input_problems([workflow])
+    assert any("docker/build-push-action" in problem for problem in problems), (given, problems)
+
+
+@pytest.mark.parametrize("context", ["frontend", "./frontend", ".", "backend/app"])
+def test_the_image_build_passes_a_path_in_this_repository(wp, context):
+    workflow = wp.read_workflow("ci.yml", BUILD.format(strategy="", given=f"          context: {context}\n"))
+    assert wp.build_input_problems([workflow]) == []
+
+
+def test_a_matrix_context_is_read_from_the_jobs_own_matrix(wp):
+    strategy = "    strategy:\n      matrix:\n        include:\n          - context: backend\n          - context: {second}\n"
+    given = "          context: ${{{{ matrix.context }}}}\n"
+    good = wp.read_workflow("ci.yml", BUILD.format(strategy=strategy.format(second="frontend"), given=given.format()))
+    assert good.problems == []
+    assert wp.build_input_problems([good]) == []
+    bad = wp.read_workflow("ci.yml", BUILD.format(strategy=strategy.format(second="'{{defaultContext}}:frontend'"), given=given.format()))
+    assert wp.build_input_problems([bad]) != []
+    unknown = wp.read_workflow("ci.yml", BUILD.format(strategy="", given=given.format()))
+    assert wp.build_input_problems([unknown]) != []
+
+
+def test_the_reviews_nightly_publisher_fails_two_ways(wp):
+    nightly = (
+        "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '3 4 * * *'\npermissions:\n  contents: read\n"
+        "jobs:\n  publish:\n    runs-on: ubuntu-latest\n    permissions:\n      packages: write\n    steps:\n"
+        "      - uses: docker/login-action@" + SHA + " # v4.8.0\n        with:\n          registry: ghcr.io\n"
+        "          username: ${{ github.actor }}\n          password: ${{ github.token }}\n"
+        "      - uses: docker/build-push-action@" + SHA + " # v7.4.0\n        with:\n"
+        "          context: '{{defaultContext}}:frontend'\n          push: true\n"
+    )
+    workflows = [*wp.read_workflows(ROOT), wp.read_workflow("nightly.yml", nightly)]
+    problems = wp.workflow_problems(workflows, wp.read_pins(ROOT))
+    assert any("nightly.yml publish" in problem and "not pinned" in problem for problem in problems), problems
+    assert any("nightly.yml publish" in problem and "context" in problem for problem in problems), problems
+
+
 # --- This repository ------------------------------------------------------------
 
 
@@ -662,19 +771,22 @@ def test_the_pins_accepted_list_keeps_its_rules(wp):
     assert wp.accepted_advisory_problems(pins.accepted_advisories, pins.actions) == []
 
 
-def test_every_release_job_and_the_tag_check_are_pinned_whole(wp):
+def test_every_privileged_job_and_the_tag_check_are_pinned_whole(wp):
     # The release's jobs run in the `release` environment and the publishing one holds a token that can write
-    # packages, attestations and releases; the tag check is pinned beside them, as the template pins it.
+    # packages, attestations and releases; the merge job's token can write the repository and its pull requests.
+    # The tag check is pinned beside them, as the template pins it.
     assert set(wp.read_pins(ROOT).jobs) == {
         "release.yml verify-source",
         "release.yml build-and-publish",
         "release.yml github-release",
+        "ci.yml merge-dependabot",
         "ci.yml action-tags",
     }
-    assert {f"{w.name} {name}" for w, name, _ in wp.secret_jobs(wp.read_workflows(ROOT))} == {
+    assert {f"{w.name} {name}" for w, name, _ in wp.privileged_jobs(wp.read_workflows(ROOT))} == {
         "release.yml verify-source",
         "release.yml build-and-publish",
         "release.yml github-release",
+        "ci.yml merge-dependabot",
     }
 
 
