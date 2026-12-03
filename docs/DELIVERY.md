@@ -24,9 +24,12 @@ push to `main`. A newer push to a pull request stops its older run; a run on
 | Action pins | Each action's tag is its pinned commit, and GitHub's advisory database has nothing for its version |
 | merge-dependabot | Runs only for Dependabot's frontend npm updates; see below |
 
-Every workflow reads the repository and no more by default; only the merge
-job can write, and every checkout drops its token. No workflow a pull request
-or a schedule starts names a secret.
+Every workflow reads the repository and no more by default, and every
+checkout drops its token. A job whose token can write, or that can see a
+secret, is privileged and pinned whole ("Action pins", below): today the merge
+job and the three release jobs, and a test holds that list, so a new one fails
+CI until a maintainer reviews it. No workflow a pull request starts names a
+secret, and of its jobs only the merge job can write.
 
 ## Releases
 
@@ -38,13 +41,20 @@ attestation, and creates the GitHub release. No package manager or project
 code runs on the runner beside its token: the frontend's `npm ci` and build
 run inside the image build (a test holds this).
 
-Every job of the release can see a secret (each runs in the `release`
+Every job of the release is privileged (each runs in the `release`
 environment, and the publishing one holds a token that can write packages,
 attestations and the release), so each is pinned whole by its digest
 ("Action pins", below): any change to one fails CI until a maintainer reviews
-it and pins it again. `docker/build-push-action` is never given `secrets`,
-`secret-envs`, `secret-files`, `build-args` or `ssh`, and no Dockerfile
-mounts a secret or an SSH agent, so the token cannot reach the image build.
+it and pins it again. In every workflow, `docker/build-push-action` builds a
+directory of this repository named as its `context`, and is never given
+`secrets`, `secret-envs`, `secret-files`, `build-args`, `ssh` or
+`github-token`; and no Dockerfile, Containerfile or `*.Dockerfile` in the
+repository mounts a secret or an SSH agent. So these workflows hand neither a
+secret nor the job's token to an image build. The action would otherwise do
+it by itself: with no context, `{{defaultContext}}` or a Git context it
+builds from Git and passes the job's token into the build as the
+`GIT_AUTH_TOKEN` secret, which a Dockerfile can mount. These checks read what
+the workflows say; "Known gaps" has what they cannot see.
 
 To release:
 
@@ -194,10 +204,15 @@ honour). With `--online`, CI's Action pins job also asks GitHub:
   nothing for the pinned version: an old version's tag really is its commit,
   so only this and the minimums stop a downgrade.
 
-**Jobs that can see a secret, pinned whole.** A job that declares an
-environment, or names `secrets` anywhere (in any letter case, after YAML has
-decoded its escapes), can see a secret: today the three release jobs. Each is
-pinned in the pins' `jobs` by its digest, the SHA-256 of the job as parsed
+**Privileged jobs, pinned whole.** A job is privileged when its token can
+write or it can see a secret. Its token can write by its own `permissions`,
+else its workflow's: `write-all`, any scope at `write`, or no `permissions`
+at all, since the repository's default could be write. It can see a secret
+when it declares an environment, or names `secrets` anywhere (in any letter
+case, after YAML has decoded its escapes), or its workflow's `env` or
+`defaults` does. Today: the merge job, whose token can write the repository
+and its pull requests, and the three release jobs. Each is pinned in the
+pins' `jobs` by its digest, the SHA-256 of the job as parsed
 (every key, and every step with all its keys) and of its workflow's `on`,
 `env`, `defaults`, `permissions` and `concurrency`, with each action's
 commit left out, so Dependabot's action bumps keep it. The tag-check job is
@@ -206,10 +221,16 @@ any value does, and fails CI until a maintainer reviews the whole job and
 pins it again: `python scripts/workflow_pins.py --print` prints every pin as
 the workflows stand, and none while any rule is broken, so a re-pin cannot
 bless what the rules refuse. A pin for a job that no longer exists fails
-too. No workflow gives `docker/build-push-action` `secrets`, `secret-envs`,
-`secret-files`, `build-args` or `ssh`: the review of the first version of
-this pull request passed the publishing token into the image build that way,
-and every check passed.
+too. No workflow gives `docker/build-push-action` a context other than a
+path in this repository (a matrix value is read from the job's own matrix),
+or `secrets`, `secret-envs`, `secret-files`, `build-args`, `ssh` or
+`github-token`, in any letter case. The reviews of this pull request passed
+the publishing token into an image build twice with every check passing:
+first through `secrets`, then with a new workflow that built
+`{{defaultContext}}:frontend`, so the action passed its own token, and
+mounted it with `RUN --mount=type=Secret`. Dockerfiles are read as BuildKit
+reads them: continuation lines joined (at the `# escape=` character when one
+is set), mount keys and types in any letter case.
 
 Requests are retried on rate limits, server errors and network errors, four
 tries at most within a six-minute budget, and any answer the check cannot
@@ -253,3 +274,10 @@ install script for any other package, for a person to decide.
 - **The release's environment reviewer and tag rules are the owner's**
   ("The owner's steps for the release, once", above); until then, anyone who
   can push a `v*.*.*` tag can publish images.
+- **The workflow checks are a best-effort layer behind review, not a
+  boundary.** They read what a workflow file says and refuse the ways the
+  reviews found to reach a token; a way nobody has thought of yet passes them.
+  A pull request a person merges can add a workflow, and only these checks
+  and that person's review stand in its way. The real protection for
+  publishing is the owner's `release` environment with a required reviewer,
+  and the tag rules.

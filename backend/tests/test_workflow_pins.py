@@ -41,8 +41,10 @@ OTHER = "0123456789abcdef0123456789abcdef01234567"
 
 
 def workflow_text(*uses: str) -> str:
+    # Read-only, as every workflow here is: a job whose token can write is privileged and must be pinned whole,
+    # which the tests of that rule hold; these hold the action pins.
     steps = "\n".join(f"      - uses: {use}" for use in uses)
-    return f"name: CI\non:\n  push:\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n{steps}\n"
+    return f"name: CI\non:\n  push:\npermissions:\n  contents: read\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n{steps}\n"
 
 
 def pins(wp, actions=None, accepted=None):
@@ -159,7 +161,7 @@ def test_refuses_an_action_not_pinned_to_a_commit(wp, uses):
 
 
 def test_allows_a_workflow_of_this_repository_called_as_a_job(wp):
-    text = "on: push\njobs:\n  call:\n    uses: ./.github/workflows/other.yml\n"
+    text = "on: push\npermissions:\n  contents: read\njobs:\n  call:\n    uses: ./.github/workflows/other.yml\n"
     assert problems_for(wp, text) == []
 
 

@@ -48,6 +48,10 @@
       "digest": "30dd976c70d429546981190e76deb27872ec726ed3d7a599ad9ed8c79bdef3a7"
     },
     {
+      "job": "ci.yml merge-dependabot",
+      "digest": "83ae36c360276987ff5a93d6ea8c7034c7e287d39d1d89ef699658da2c820c31"
+    },
+    {
       "job": "release.yml build-and-publish",
       "digest": "88363a67ff041da7e15b6a4e120940da23470afd6fe3a2698e10b1ca54094f15"
     },

@@ -65,13 +65,14 @@ Two findings shaped the decision:
   `.github/workflow-pins.json`; CI's action-tags job checks each version's tag
   is that commit and that GitHub's advisory database has nothing for it.
 
-- **Jobs that can see a secret are pinned whole.** The release's three jobs
-  (the `release` environment, and the publishing job's token that can write
-  packages, attestations and the release) are pinned by digest in
-  `.github/workflow-pins.json`, checked offline, as the template pins its
-  deploy jobs; so is the tag-check job. `docker/build-push-action` is never
-  given an input that carries a secret, an SSH agent or a value into the
-  image build.
+- **Privileged jobs are pinned whole.** A job whose token can write, or
+  that can see a secret, is pinned by digest in `.github/workflow-pins.json`,
+  checked offline, as the template pins its deploy jobs: the release's three
+  jobs (the `release` environment, and the publishing job's token that can
+  write packages, attestations and the release) and the merge job; the
+  tag-check job is pinned beside them. `docker/build-push-action` builds a
+  directory of this repository and is never given an input that carries a
+  secret, an SSH agent, a value or the job's token into the image build.
 
 ## Review, 2026-12-02
 
@@ -97,6 +98,29 @@ a stricter public-docs scan over every tracked Markdown file, and hashes on
 every locked package; all are in. The owner's release safeguards (a required
 reviewer on the `release` environment, a `v*.*.*` tag rule, protected `v*`
 tags) are settings, listed in `docs/DELIVERY.md`.
+
+## Review, round 2
+
+The bypass review held the second version on a new class: a new nightly
+workflow, on push and a schedule with `packages: write`, logged in to GHCR
+with its own `github.token` and built `{{defaultContext}}:frontend` with
+`push: true`. With a Git context, the build action passes the job's token
+into the build as a secret, and the Dockerfile mounted it with
+`type=Secret`, which the case-sensitive test missed. The pins check passed:
+the rule covered jobs that can see a secret, and the job's own token was
+not counted. The fixes, test first, are general rules rather than patterns:
+
+- A job whose token can write (its own `permissions`, its workflow's,
+  `write-all`, or none at all) is privileged and pinned whole, like a job
+  that can see a secret; the merge job is now pinned too.
+- The build action needs an explicit path context in this repository, and
+  never `github-token`.
+- Dockerfiles are read as BuildKit reads them, every one in the tree.
+- The tests select workflows by their triggers, not by file name.
+
+These checks stay a best-effort layer behind review: the real protection
+for publishing is the owner's `release` environment with a required
+reviewer, and the tag rules (`docs/DELIVERY.md`, "Known gaps").
 
 ## Consequences
 

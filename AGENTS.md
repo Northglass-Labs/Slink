@@ -71,12 +71,13 @@ python scripts/workflow_pins.py
   that declares an install script fails a test until a person decides.
 - **Workflows:** pin every action to a commit with its full version in a
   comment, list it in `.github/workflow-pins.json` with a minimum version, and
-  grant each job the least the token needs. A job that can see a secret (the
-  release's) is pinned whole by its digest: change one only with the
-  maintainers' review, then re-pin from
-  `python scripts/workflow_pins.py --print`. The merge job's guards are held
-  by `backend/tests/test_workflows.py`; loosening one is a reviewed decision
-  with an ADR, never a test edit to make CI pass.
+  grant each job the least the token needs. A job whose token can write or
+  that can see a secret (the merge job and the release's) is pinned whole by
+  its digest: change one only with the maintainers' review, then re-pin from
+  `python scripts/workflow_pins.py --print`. An image build names a
+  directory of this repository as its `context`, never the Git context. The
+  merge job's guards are held by `backend/tests/test_workflows.py`; loosening
+  one is a reviewed decision with an ADR, never a test edit to make CI pass.
 - **Accepting an advisory** (the npm accept-list, or an action advisory) is the
   maintainers' security decision, dated and with a reason.
 - **Releases** are a maintainer's version tag on reviewed `main`

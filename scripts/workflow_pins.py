@@ -409,7 +409,15 @@ WORKFLOW_KEYS = ("on", "env", "defaults", "permissions", "concurrency")
 # Inputs of docker/build-push-action that carry a secret, an SSH agent or a value into the image build. The review
 # of #70 passed the publishing job's token into the build with `secrets:` and a RUN --mount=type=secret, and every
 # check passed. No workflow here needs any of them. GitHub reads an action's inputs in any letter case.
-REFUSED_BUILD_INPUTS = ("secrets", "secret-envs", "secret-files", "build-args", "ssh")
+REFUSED_BUILD_INPUTS = ("secrets", "secret-envs", "secret-files", "build-args", "ssh", "github-token")
+
+# A build context in this repository: a plain relative path, no `..` segment, to a directory that exists. The action
+# builds a missing context, `{{defaultContext}}` (with or without a subdirectory) or a Git or URL context from Git,
+# and passes the job's token to BuildKit as a secret to fetch it (the round-2 review).
+PATH_CONTEXT = re.compile(r"(?!/)[A-Za-z0-9._/-]+")
+MATRIX_VALUE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}")
+
+_ABSENT = object()
 
 SECRETS = re.compile(r"\bsecrets\b", re.IGNORECASE)
 
@@ -455,12 +463,43 @@ def secret_jobs(workflows) -> list:
     return found
 
 
+def _can_write(permissions) -> bool:
+    """Whether a job's token can write, by its effective `permissions`: absent (the repository's default could be
+    write), `write-all`, or any scope at `write`; or anything else than read or none, which fails closed."""
+    if permissions is _ABSENT or permissions is None:
+        return True
+    if isinstance(permissions, str):
+        return permissions.strip().lower() != "read-all"
+    if isinstance(permissions, dict):
+        return any(not isinstance(level, str) or level.strip().lower() not in ("read", "none") for level in permissions.values())
+    return True
+
+
+def privileged_jobs(workflows) -> list:
+    """Every job that is privileged, with why: one that can see a secret (`secret_jobs`), and one whose own token can
+    write, by its job-level permissions, else its workflow's, else the repository's default, which could be write.
+    The job's own token is the publishing credential of a workflow that writes packages or releases."""
+    secret = {(workflow.name, name): why for workflow, name, why in secret_jobs(workflows)}
+    found = []
+    for workflow in workflows:
+        for name, job in (workflow.value.get("jobs") or {}).items():
+            if not isinstance(job, dict):
+                continue
+            if (workflow.name, name) in secret:
+                found.append((workflow, name, secret[(workflow.name, name)]))
+                continue
+            permissions = job.get("permissions", _ABSENT) if "permissions" in job else workflow.value.get("permissions", _ABSENT)
+            if _can_write(permissions):
+                found.append((workflow, name, "its token can write"))
+    return found
+
+
 def job_pin_problems(workflows, pins: Pins) -> list:
-    """Every job that can see a secret, and any other job the pins name (the tag check), held to its pin; and every pin
-    held to a job that exists."""
+    """Every privileged job (one that can see a secret or whose token can write), and any other job the pins name (the
+    tag check), held to its pin; and every pin held to a job that exists."""
     problems = []
     jobs = {f"{workflow.name} {name}": (workflow, name) for workflow in workflows for name in (workflow.value.get("jobs") or {})}
-    must = {f"{workflow.name} {name}" for workflow, name, _ in secret_jobs(workflows)}
+    must = {f"{workflow.name} {name}" for workflow, name, _ in privileged_jobs(workflows)}
     for where in sorted(must | set(pins.jobs)):
         if where not in jobs:
             problems.append(f"{where} is pinned in {PINS_FILE} (\"jobs\"), but there is no such job: remove the pin")
@@ -469,7 +508,7 @@ def job_pin_problems(workflows, pins: Pins) -> list:
         pinned = pins.jobs.get(where)
         if pinned is None:
             problems.append(
-                f"{where}: it can see a secret and is not pinned. Such a job is reviewed whole, then pinned in {PINS_FILE} "
+                f"{where}: it can see a secret or its token can write, and is not pinned. Such a job is reviewed whole, then pinned in {PINS_FILE} "
                 f"(\"jobs\") by its digest, now {digest}: python scripts/workflow_pins.py --print prints every pin once no "
                 "rule is broken"
             )
@@ -483,7 +522,32 @@ def job_pin_problems(workflows, pins: Pins) -> list:
     return problems
 
 
-def build_input_problems(workflows) -> list:
+def _matrix_values(job: dict, key: str) -> list:
+    """Every value a job's own matrix gives `key`: from `include` entries and from a list under the key."""
+    matrix = (job.get("strategy") or {}).get("matrix") if isinstance(job.get("strategy"), dict) else None
+    if not isinstance(matrix, dict):
+        return []
+    values = [entry[key] for entry in matrix.get("include") or [] if isinstance(entry, dict) and key in entry]
+    listed = matrix.get(key)
+    return values + (listed if isinstance(listed, list) else [])
+
+
+def _context_problem(value, root: Path):
+    """What is wrong with one build context, or "" for a plain relative path to a directory in this repository."""
+    if not isinstance(value, str) or not PATH_CONTEXT.fullmatch(value) or "//" in value:
+        return f"its context {json.dumps(value)} is not a plain relative path in this repository"
+    parts = [part for part in value.split("/") if part not in ("", ".")]
+    if ".." in parts:
+        return f"its context {json.dumps(value)} leaves this repository"
+    if not (Path(root) / Path(*parts) if parts else Path(root)).is_dir():
+        return f"its context {json.dumps(value)} is no directory in this repository"
+    return ""
+
+
+def build_input_problems(workflows, root: Path = ROOT) -> list:
+    """docker/build-push-action, in every workflow: an explicit path context in this repository (a matrix value read
+    from the job's own matrix), and no input that carries a secret, an SSH agent, a value or the job's token into the
+    image build. Inputs are read in any letter case, as GitHub reads them."""
     problems = []
     for workflow in workflows:
         for name, job in (workflow.value.get("jobs") or {}).items():
@@ -491,13 +555,30 @@ def build_input_problems(workflows) -> list:
             for index, step in enumerate(steps if isinstance(steps, list) else []):
                 if not isinstance(step, dict) or not str(step.get("uses", "")).strip().startswith("docker/build-push-action@"):
                     continue
+                where = f"{workflow.name} {name}, step {index + 1}: docker/build-push-action"
                 given = step.get("with") if isinstance(step.get("with"), dict) else {}
                 for key in sorted(given):
                     if str(key).lower() in REFUSED_BUILD_INPUTS:
                         problems.append(
-                            f"{workflow.name} {name}, step {index + 1}: docker/build-push-action is given `{key}`, which "
-                            "carries a secret, an SSH agent or a value into the image build; no workflow here needs it"
+                            f"{where} is given `{key}`, which carries a secret, an SSH agent, a value or the job's token "
+                            "into the image build; no workflow here needs it"
                         )
+                contexts = [value for key, value in given.items() if str(key).lower() == "context"]
+                if not contexts:
+                    problems.append(
+                        f"{where} has no context: it would build from the Git context and pass the job's token into the "
+                        "build to fetch it. Name a directory of this repository"
+                    )
+                    continue
+                for context in contexts:
+                    matrix = MATRIX_VALUE.fullmatch(context.strip()) if isinstance(context, str) else None
+                    values = _matrix_values(job, matrix.group(1)) if matrix else [context]
+                    if matrix and not values:
+                        problems.append(f"{where} takes its context from the matrix value {matrix.group(1)}, which the job's matrix does not give")
+                    for value in values:
+                        what = _context_problem(value, root)
+                        if what:
+                            problems.append(f"{where}: {what}; a missing, default, Git or URL context builds from Git with the job's token")
     return problems
 
 
@@ -506,7 +587,7 @@ def printable_pins(workflows, pins: Pins):
     pin; none at all while any rule is broken, whose problems are given instead. A re-pin can bless a change a person
     reviewed, never one the rules refuse."""
     names = {f"{workflow.name} {name}": (workflow, name) for workflow in workflows for name in (workflow.value.get("jobs") or {})}
-    wanted = {f"{workflow.name} {name}" for workflow, name, _ in secret_jobs(workflows)} | {where for where in pins.jobs if where in names}
+    wanted = {f"{workflow.name} {name}" for workflow, name, _ in privileged_jobs(workflows)} | {where for where in pins.jobs if where in names}
     jobs = {where: job_digest(*names[where]) for where in sorted(wanted)}
     problems = workflow_problems(workflows, Pins(pins.actions, pins.minimums, pins.accepted_advisories, jobs))
     return (problems, {}) if problems else ([], jobs)

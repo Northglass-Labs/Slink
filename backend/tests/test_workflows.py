@@ -613,9 +613,11 @@ def test_the_image_build_runs_only_packages_the_merge_job_holds(flows):
     assert not [specifier for specifier in imported if specifier == "vitest" or specifier.startswith("vitest/")]
     vitest_config = (ROOT / "frontend" / "vitest.config.ts").read_text()
     assert "from 'vitest/config'" in vitest_config and "./vite.config" in vitest_config
-    # Both configs are type-checked; the image's build context holds vite.config.ts alone.
-    node_config = json.loads((ROOT / "frontend" / "tsconfig.node.json").read_text())
-    assert set(node_config["include"]) == {"vite.config.ts", "vitest.config.ts"}
+    # Both configs are type-checked; the image's build context (.dockerignore) holds vite.config.ts alone, and an
+    # include that matches no file is no error. tsconfig files allow comments, so the include list is read alone.
+    node_config = (ROOT / "frontend" / "tsconfig.node.json").read_text()
+    include = re.findall(r'^\s*"include"\s*:\s*(\[[^\]]*\])', node_config, re.M)
+    assert len(include) == 1 and set(json.loads(include[0])) == {"vite.config.ts", "vitest.config.ts"}
 
 
 def test_labels_a_held_update_daily_run_with_the_jobs_own_token(flows, tmp_path):
