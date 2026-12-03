@@ -285,19 +285,25 @@ def test_the_backend_audits_what_ships_with_a_pip_audit_of_its_own(flows):
     # The #79 review: pip-audit ran in the interpreter the development lock installs into, so a development package
     # that merged itself could load there (a .pth file runs at every start) and hide an advisory. The auditor has its
     # own lock (scripts/requirements-audit.txt, which the merge job never merges) and its own environment, and reads
-    # the requirement files alone (--disable-pip -r); nothing of the development lock runs in it.
+    # the requirement files alone (--disable-pip -r). Both come before the development lock is installed: a package
+    # that had run in this job (in pytest, say) could plant what a later interpreter loads, such as a sitecustomize.py
+    # in the base Python a venv starts from, so nothing of the development lock has run when the audit does.
     job = job_of(flows, "ci.yml", "backend")
     steps = [candidate for candidate in job["steps"] if "run" in candidate]
     runs = [candidate["run"].strip() for candidate in steps]
     install = "pip install --require-hashes --only-binary :all: -r requirements-dev.txt"
     audit = AUDITOR.format("requirements.txt")
-    assert runs.index(install) < runs.index(AUDITOR_ENV) < runs.index(audit)
+    assert runs.index(AUDITOR_ENV) < runs.index(audit) < runs.index(install)
     assert steps[runs.index(AUDITOR_ENV)].get("working-directory") is None
     assert steps[runs.index(audit)].get("working-directory") == "backend"
     assert [run for run in runs if "pip-audit" in run and run not in (AUDITOR_ENV, audit)] == []
     assert not any(str(candidate.get("uses", "")).startswith("pypa/gh-action-pip-audit@") for candidate in job["steps"])
     setup = next(candidate for candidate in job["steps"] if str(candidate.get("uses", "")).startswith("actions/setup-python@"))
-    assert setup["with"]["cache-dependency-path"].split() == ["backend/requirements.txt", "backend/requirements-dev.txt"]
+    assert setup["with"]["cache-dependency-path"].split() == [
+        "backend/requirements.txt",
+        "backend/requirements-dev.txt",
+        "scripts/requirements-audit.txt",
+    ]
 
 
 def test_the_action_tags_job_asks_github_about_each_actions_tag_with_a_read_only_token(flows):
@@ -895,9 +901,16 @@ def test_reads_this_repositorys_own_python_locks(python_check):
     assert python_check.between(real, bumped("idna", "99.0.0")) == "held=idna (indirect)\n"
     tools = re.compile(r"^pytest==\S+ \\$", re.M)
     assert python_check.between(real, (real[0], tools.sub("pytest==99.0.0 \\\\", real[1]))) == "held=\n"
+    # pip-compile writes what it calls unsafe (pip, setuptools) last, under a comment of its own; an update of one that
+    # nothing declares is indirect. The development lock has none since pip-audit left it for a lock of its own, so the
+    # auditor's section stands in.
+    audit = (ROOT / "scripts" / "requirements-audit.txt").read_text()
+    section = audit[audit.index("# The following packages are considered to be unsafe in a requirements file:"):]
     unsafe = re.compile(r"^pip==\S+ \\$", re.M)
-    assert unsafe.search(real[1])
-    assert python_check.between(real, (real[0], unsafe.sub("pip==99.0.0 \\\\", real[1]))) == "held=pip (indirect)\n"
+    assert unsafe.search(section)
+    with_pip = (real[0], real[1] + "\n" + section)
+    assert python_check.between(with_pip, with_pip) == "held=\n"
+    assert python_check.between(with_pip, (real[0], unsafe.sub("pip==99.0.0 \\\\", with_pip[1]))) == "held=pip (indirect)\n"
 
 
 @requires_jq
