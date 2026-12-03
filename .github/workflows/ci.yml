@@ -212,7 +212,9 @@ jobs:
           target: production
           push: false
 
-  secrets:
+  # Its id is not `secrets`: the pins check reads any value naming secrets as a
+  # job that can see one, and the merge job's needs would name it.
+  secret-scan:
     name: Secret scan (Git history and current tree)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -280,7 +282,7 @@ jobs:
   # here, so they wait for review too (docs/DELIVERY.md). Nothing is released by
   # a merge: a person tags a release.
   merge-dependabot:
-    needs: [backend, frontend, containers, deployment-render, secrets, action-tags]
+    needs: [backend, frontend, containers, deployment-render, secret-scan, action-tags]
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.user.login == 'dependabot[bot]' &&
@@ -331,8 +333,11 @@ jobs:
           echo "held=$held" >> "$GITHUB_OUTPUT"
 
       # The build toolchain's updates, and indirect ones, go to the daily
-      # maintenance run, never this job: Vite, its plugins, Rolldown, esbuild,
-      # Rollup and Tailwind build the bundle every release ships. Names alone
+      # maintenance run, never this job: TypeScript type-checks every image
+      # build (`tsc -b && vite build`), and Vite, its plugins, Rolldown,
+      # esbuild, Rollup and Tailwind build the bundle every release ships; the
+      # build loads nothing else (a test holds vite.config.ts's imports to this
+      # list, and Vitest reads its own vitest.config.ts). Names alone
       # miss what an update moves underneath (a vite update can move rolldown,
       # and the toolchain runs packages no toolchain name matches, such as
       # picomatch), and a security update skips the cooldown and names only the
@@ -345,8 +350,8 @@ jobs:
       # below-one writes names):
       # - a toolchain package that moved, at any depth;
       # - anything that moved inside what a toolchain package runs: the closure
-      #   of vite, @vitejs/plugin-react, @tailwindcss/vite, tailwindcss,
-      #   esbuild, rollup and rolldown, through dependencies, optional
+      #   of typescript, vite, @vitejs/plugin-react, @tailwindcss/vite,
+      #   tailwindcss, esbuild, rollup and rolldown, through dependencies, optional
       #   dependencies and peers, each resolved as Node resolves it from the
       #   package's own folder up, in either lockfile. A peer is followed even
       #   when the lockfile marks it optional (Vite loads jiti, lightningcss
@@ -405,7 +410,7 @@ jobs:
                   .todo[0] as $path | .todo |= .[1:]
                   | reduce ($path | requires($pkgs)) as $next (.; if .seen[$next] then . else .seen[$next] = true | .todo += [$next] end))
               | .seen;
-            def roots: [keys[] | select(test("(^|/)node_modules/(vite|@vitejs/plugin-react|@tailwindcss/vite|tailwindcss|esbuild|rollup|rolldown)$"))];
+            def roots: [keys[] | select(test("(^|/)node_modules/(typescript|vite|@vitejs/plugin-react|@tailwindcss/vite|tailwindcss|esbuild|rollup|rolldown)$"))];
             def direct: (.[""] // {}) | [(.dependencies // {}), (.devDependencies // {}), (.optionalDependencies // {}), (.peerDependencies // {}) | keys[]];
             def changed:
               if type != "object" or (.files | type) != "array" or (.files | length) == 0
@@ -421,7 +426,7 @@ jobs:
             | $outside + [$moved[]
                | named as $package
                | ($package | shown) as $name
-               | if test("(^|/)node_modules/(vite|@vitejs/[^/]+|tailwindcss|@tailwindcss/[^/]+|esbuild|@esbuild/[^/]+|rolldown|@rolldown/[^/]+|rollup|@rollup/[^/]+)$") then $name
+               | if test("(^|/)node_modules/(typescript|vite|@vitejs/[^/]+|tailwindcss|@tailwindcss/[^/]+|esbuild|@esbuild/[^/]+|rolldown|@rolldown/[^/]+|rollup|@rollup/[^/]+)$") then $name
                  elif $package | startswith("@types/") then empty
                  elif $runs[.] then "\($name) (run by the toolchain)"
                  elif $explained[.] | not then "\($name) (indirect)"

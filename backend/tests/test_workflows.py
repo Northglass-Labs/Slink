@@ -589,7 +589,7 @@ def test_the_image_build_runs_only_packages_the_merge_job_holds(flows):
     for specifier in imported:
         package_name = "/".join(specifier.split("/")[:2]) if specifier.startswith("@") else specifier.split("/")[0]
         assert named.search(f"node_modules/{package_name}"), f"vite.config.ts imports {specifier}, which the merge job does not hold"
-    assert "vitest" not in config
+    assert not [specifier for specifier in imported if specifier == "vitest" or specifier.startswith("vitest/")]
     vitest_config = (ROOT / "frontend" / "vitest.config.ts").read_text()
     assert "from 'vitest/config'" in vitest_config and "./vite.config" in vitest_config
 
