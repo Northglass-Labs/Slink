@@ -195,13 +195,63 @@ first (red: 24 failed, 262 passed; green: 286):
   and reads both comments); red 5 failed, 116 passed; green 315. Tests where
   the character ban alone refuses a cache mount (shown to fail without it).
 
+## Base images (2026-12-03, branch `chore/base-images`)
+
+#70 merged as `69ba826`. The first follow-up: the daily audit's image scans.
+Scanned locally as the release scans (Trivy 0.70.0, fixable critical and
+high): the newest bases alone (python:3.12-slim 5b5fe80, #71's digest;
+nginx-unprivileged 1.31.7-trixie, #66's) still left libzstd1 (high) in the
+API and libbrotli1 (critical) and sixty highs in the frontend, all fixed in
+Debian's security updates but not yet in the base images. Both images now
+take those updates at build (`apt-get upgrade`), and both scan clean. Test
+first (red on the old Dockerfiles; green: 316). #66 and #71 are superseded
+by the same digests; Dependabot closes them once main has them.
+
+### #77 review round (2026-12-03)
+
+The review held on one must-fix: the release scanned a no-cache amd64
+candidate, then built the image it pushed separately, from the Actions
+cache, for amd64 and arm64. The `apt-get upgrade` layer is keyed on its
+text and the base digest, so a later release would reuse a stale cached
+layer while the fresh candidate scanned 0/0, and arm64 was never scanned.
+Fixed, test first (red: 3 failed, 42 passed; green: 318):
+
+- One build of both platforms (arm64 under the QEMU emulator BuildKit's own
+  image carries) with no cache, pushed to a registry of the job's own
+  (`registry:3` by digest, as a service on localhost:5000).
+- Trivy scans each platform there by the build's digest (`TRIVY_PLATFORM`,
+  `TRIVY_IMAGE_SRC=remote`), with no cached database.
+- Only then the GHCR login, and `docker buildx imagetools create` copies that
+  digest to the version's tag; the step fails unless GHCR names the same
+  digest, and the attestation names it.
+- No step reads or writes the Actions cache. The daily audit's image job is
+  the release's steps up to its last scan (a test holds them the same), so
+  it scans both platforms too. `build-and-publish` re-pinned.
+- Round 2 (bypass review held on credential timing): trivy-action handed
+  the job's token to setup-trivy, whose checkout kept it on disk from the
+  first scan on, with Trivy on PATH for every later step. Now each scan is
+  `docker run` of `aquasec/trivy:0.70.0` pinned by digest with nothing of
+  the runner's but the host network; no workflow uses trivy-action or
+  setup-trivy (a test); before the GHCR login run only the checkout, the
+  builder, the build and the scans (a test); the registry binds
+  127.0.0.1; BuildKit is pinned (`moby/buildkit:v0.35.1` by digest, what
+  `buildx-stable-1` was). trivy-action left the pins; the hygiene test that
+  the release scans now looks for the Trivy container. Red: 2 failed, 44
+  passed; green: 319.
+- Run locally with these steps (a registry, a builder on the host network,
+  Trivy 0.70.0 by digest, the publish step's own script copying to a second
+  registry): both images built both platforms with no cache, all four scans
+  0/0 with the right architecture each, and the copy kept the frontend's
+  index digest with both platforms and both attestations. The amd64 half
+  ran with no binfmt registered on the host, so BuildKit's own emulator
+  carries a whole foreign build (npm, esbuild and rolldown included).
+
 ## Next
 
-- Review, then merge pull request #70 (a maintainer's call).
-- After it merges: comment `@dependabot rebase` on the open Dependabot pull
-  requests so they run the new CI; Dependabot may also replace the frontend
-  group with the new smaller groups.
-- Refresh the base images (review Dependabot's base updates).
-- Decide whether to move Python to a layout Dependabot can compile.
+- #70 merged. Review, then merge #77, the base images (a maintainer's call);
+  Dependabot then closes #66 and #71, whose digests it carries. The Audit
+  workflow, run on its branch, passed with both images scanned.
+- Move Python to a layout Dependabot can compile (pip-compile), so Python
+  updates merge themselves: the next pull request.
 - Stale branches from merged or closed pull requests remain on GitHub; the
   maintainers decide whether to delete them.

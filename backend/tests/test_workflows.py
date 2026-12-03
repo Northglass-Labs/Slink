@@ -82,23 +82,34 @@ def run_step(tmp_path, run, env):
     return {"status": done.returncode, "stdout": done.stdout, "stderr": done.stderr, "output": output.read_text(), "summary": summary.read_text()}
 
 
-def fake_gh(tmp_path, routes):
-    """A PATH whose `gh` answers each call by its exact arguments, and fails a call it does not know or one routed to None."""
-    folder = tmp_path / f"gh-{len(list(tmp_path.iterdir()))}"
+def fake_command(tmp_path, name, routes):
+    """A PATH whose `name` answers each call by its exact arguments, and fails a call it does not know or one routed to
+    None. Each call is recorded, one a line, in `calls` beside it (the PATH's first folder)."""
+    folder = tmp_path / f"{name}-{len(list(tmp_path.iterdir()))}"
     folder.mkdir()
     for args, answer in routes.items():
         if answer is not None:
             (folder / f"{re.sub(r'[^A-Za-z0-9]', '_', args)}.json").write_text(answer)
-    gh = folder / "gh"
-    gh.write_text(
+    command = folder / name
+    command.write_text(
         "#!/bin/sh\n"
+        f"printf '%s\\n' \"$*\" >> \"{folder}/calls\"\n"
         f"file=\"{folder}/$(printf '%s' \"$*\" | tr -c 'A-Za-z0-9' '_').json\"\n"
-        "[ -f \"$file\" ] || { echo \"HTTP 502: Bad Gateway (gh $*)\" >&2; exit 1; }\n"
+        f"[ -f \"$file\" ] || {{ echo \"HTTP 502: Bad Gateway ({name} $*)\" >&2; exit 1; }}\n"
         "cat \"$file\"\n"
     )
-    gh.chmod(0o755)
+    command.chmod(0o755)
     path = ":".join(part for part in (str(folder), "/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"))
     return path
+
+
+def fake_gh(tmp_path, routes):
+    """A PATH whose `gh` answers each call by its exact arguments (fake_command)."""
+    return fake_command(tmp_path, "gh", routes)
+
+
+def uses(candidate, action):
+    return str(candidate.get("uses", "")).startswith(f"{action}@")
 
 
 def outputs_of(text):
@@ -784,17 +795,21 @@ def test_the_audit_checks_each_ecosystem_that_ships_strictly(flows):
 
 
 def test_the_audit_scans_both_published_images_as_a_release_does(flows):
+    # The release's own steps, from the checkout to its last scan, and nothing after them: both platforms of one
+    # uncached build, each scanned by its digest, and no credential to publish with.
     images = flows["audit.yml"].value["jobs"]["images"]
     release = flows["release.yml"].value["jobs"]["build-and-publish"]
     assert images["strategy"]["matrix"]["include"] == [
         {key: value for key, value in entry.items() if key != "image"} for entry in release["strategy"]["matrix"]["include"]
     ]
-    scan = next(candidate for candidate in images["steps"] if str(candidate.get("uses", "")).startswith("aquasecurity/trivy-action@"))
-    release_scan = next(candidate for candidate in release["steps"] if str(candidate.get("uses", "")).startswith("aquasecurity/trivy-action@"))
-    assert scan["uses"] == release_scan["uses"]
-    assert scan["with"] == release_scan["with"]
-    assert scan["with"]["exit-code"] == "1"
-    assert scan["with"]["severity"] == "CRITICAL,HIGH"
+    assert images["services"] == release["services"]
+    scans = scan_steps(release)
+    assert len(scans) == 2
+    assert images["steps"] == release["steps"][: release["steps"].index(scans[-1]) + 1]
+
+
+def scan_steps(job):
+    return [candidate for candidate in job["steps"] if str(candidate.get("name", "")).startswith("Scan the ")]
 
 
 # --- The release ------------------------------------------------------------------------------------------------------
@@ -806,6 +821,117 @@ def test_the_release_runs_only_for_a_version_tag_and_runs_no_package_manager_bes
     for job_name, job in release["jobs"].items():
         for candidate in job.get("steps", []):
             assert not RUNS_PACKAGE_CODE.search(candidate.get("run", "")), (job_name, candidate.get("name"))
+
+
+SCANNED = "localhost:5000/slink-${{ matrix.name }}@${{ steps.build.outputs.digest }}"
+# Trivy as a container pinned by digest, given nothing of the runner's but the host network, to reach the job's
+# registry: no file, no variable, no token.
+SCANNER = re.compile(
+    r"docker run --rm --network host (?P<image>aquasec/trivy:(?P<version>\d+\.\d+\.\d+)@sha256:[0-9a-f]{64}) "
+    r'image --platform (?P<platform>linux/[a-z0-9]+) --image-src remote --exit-code 1 --ignore-unfixed --severity CRITICAL,HIGH "\$IMAGE"'
+)
+# Actions handed the job's token by default: trivy-action passes it to setup-trivy, whose checkout leaves it on disk.
+TOKEN_BY_DEFAULT = ("aquasecurity/trivy-action", "aquasecurity/setup-trivy")
+
+
+def test_the_release_publishes_the_digest_it_scanned_on_both_platforms_from_one_uncached_build(flows):
+    # The #77 review, round 1: the release scanned a fresh amd64 build, then built again to push, from the Actions
+    # cache, for amd64 and arm64, so a cached `apt-get upgrade` layer could ship while the scan read 0/0, and arm64 was
+    # never scanned. Now one build of both platforms, with no cache, goes to the job's own registry, and each platform
+    # is scanned there by digest before that digest is copied to GHCR. Round 2: trivy-action handed the job's token to
+    # setup-trivy, whose checkout left it on disk from the first scan on, with the scanner on PATH for every later
+    # step, publish included. So the scanner is a container pinned by digest, and no GHCR login exists before both
+    # scans: before the login run only the checkout, the builder, the build and the scans.
+    job = flows["release.yml"].value["jobs"]["build-and-publish"]
+    steps = job["steps"]
+    [registry] = job["services"].values()
+    assert re.fullmatch(r"registry:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}", registry["image"])
+    assert registry["ports"] == ["127.0.0.1:5000:5000"]  # the runner's loopback only
+    [buildx] = [candidate for candidate in steps if uses(candidate, "docker/setup-buildx-action")]
+    assert list(buildx["with"]) == ["driver-opts"]
+    # On the runner's network, to reach the job's registry, with BuildKit itself pinned by digest.
+    options = buildx["with"]["driver-opts"].split()
+    assert len(options) == 2 and options[0] == "network=host"
+    assert re.fullmatch(r"image=moby/buildkit:v\d+\.\d+\.\d+@sha256:[0-9a-f]{64}", options[1]), options
+    # One build, so no second one, unscanned, can be what is pushed.
+    [build] = [candidate for candidate in steps if uses(candidate, "docker/build-push-action")]
+    given = build["with"]
+    assert build["id"] == "build"
+    assert given["platforms"] == "linux/amd64,linux/arm64"
+    assert (given["push"], given["no-cache"]) == ("true", "true")
+    assert given["tags"] == "localhost:5000/slink-${{ matrix.name }}:candidate"
+    assert not {"cache-from", "cache-to", "load", "outputs"} & set(given)
+    scans = scan_steps(job)
+    found = [SCANNER.fullmatch(scan.get("run", "").strip()) for scan in scans]
+    assert found and all(found), [scan.get("run") for scan in scans]
+    assert [match["platform"] for match in found] == given["platforms"].split(",")
+    assert len({match["image"] for match in found}) == 1
+    assert tuple(int(part) for part in found[0]["version"].split(".")) >= (0, 70, 0)
+    for scan in scans:
+        assert scan["env"] == {"IMAGE": SCANNED}
+    [login] = [candidate for candidate in steps if uses(candidate, "docker/login-action")]
+    before = steps[: steps.index(login)]
+    assert [str(candidate.get("uses", "run")).split("@")[0] for candidate in before] == [
+        "actions/checkout",
+        "docker/setup-buildx-action",
+        "docker/build-push-action",
+        "run",
+        "run",
+    ]
+    assert before[3:] == scans
+    publish = step(job, name="Publish the scanned digest")
+    [attest] = [candidate for candidate in steps if uses(candidate, "actions/attest-build-provenance")]
+    order = [steps.index(candidate) for candidate in (build, *scans, login, publish, attest)]
+    assert order == sorted(order), [candidate.get("name") for candidate in steps]
+    assert publish["env"] == {
+        "SOURCE": SCANNED,
+        "TARGET": "${{ matrix.image }}:${{ github.ref_name }}",
+        "DIGEST": "${{ steps.build.outputs.digest }}",
+    }
+    assert attest["with"]["subject-digest"] == "${{ steps.build.outputs.digest }}"
+    # Nothing restored from, or saved to, the Actions cache: the scans fetch Trivy's database afresh in their container.
+    for candidate in steps:
+        assert not {"cache-from", "cache-to", "cache-binary"} & set(candidate.get("with") or {}), candidate.get("name")
+
+
+def test_no_workflow_uses_an_action_that_leaves_the_jobs_token_on_disk(flows):
+    found = [
+        (name, job_name, candidate.get("uses"))
+        for name, workflow in flows.items()
+        for job_name, job in workflow.value["jobs"].items()
+        for candidate in job.get("steps", [])
+        if any(uses(candidate, action) for action in TOKEN_BY_DEFAULT)
+    ]
+    assert found == []
+
+
+@requires_jq
+def test_the_release_tags_only_the_scanned_digest_and_fails_if_the_registry_names_another(flows, tmp_path):
+    publish = step(flows["release.yml"].value["jobs"]["build-and-publish"], name="Publish the scanned digest")
+    scanned = "sha256:" + "a" * 64
+    target = "ghcr.io/northglass-labs/slink-api:v1.2.3"
+    create = f"buildx imagetools create --tag {target} localhost:5000/slink-api@{scanned}"
+    inspect = f"buildx imagetools inspect {target} --format {{{{json .Manifest}}}}"
+
+    def index(digest):
+        return json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "digest": digest})
+
+    def publish_with(routes, digest=scanned):
+        path = fake_command(tmp_path, "docker", routes)
+        env = {"SOURCE": f"localhost:5000/slink-api@{digest}", "TARGET": target, "DIGEST": digest, "PATH": path}
+        result = run_step(tmp_path, publish["run"], env)
+        calls = Path(path.split(":")[0], "calls")
+        return result["status"], calls.read_text().splitlines() if calls.exists() else []
+
+    assert publish_with({create: "", inspect: index(scanned)}) == (0, [create, inspect])
+    assert publish_with({create: "", inspect: index("sha256:" + "b" * 64)})[0] != 0
+    assert publish_with({create: None, inspect: index(scanned)})[0] != 0
+    assert publish_with({create: "", inspect: None})[0] != 0
+    assert publish_with({create: "", inspect: "not json"})[0] != 0
+    assert publish_with({create: "", inspect: json.dumps({"digest": ""})})[0] != 0
+    # A digest that is not one copies nothing.
+    for digest in ("", "sha256:", "sha256:" + "A" * 64, "latest"):
+        assert publish_with({create: "", inspect: index(digest)}, digest) == (1, []), digest
 
 
 # --- Dependabot -------------------------------------------------------------------------------------------------------

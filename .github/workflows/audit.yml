@@ -4,8 +4,8 @@ name: Audit
 # everything Slink ships: any advisory in the frontend's npm packages fails
 # (scripts/audit.mjs --strict, with its dated accept-list), so does any in
 # either Python lock, and so does a fixable critical or high one in either
-# production image, judged as the release workflow judges it before it
-# publishes. Pull requests audit the npm packages and the production Python
+# production image, on amd64 or arm64, built and judged as the release
+# workflow builds and judges it before it publishes. Pull requests audit the npm packages and the production Python
 # lock; the images are audited here and at release, as their new advisories
 # come with no pull request (docs/DELIVERY.md, "Audits"). GitHub emails a
 # failed scheduled run to whoever last changed the cron line.
@@ -62,10 +62,13 @@ jobs:
       - working-directory: backend
         run: pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements-dev.lock
 
+  # The release's own steps up to its last scan (release.yml; a test holds the
+  # two the same): both platforms of one uncached build, in a registry of the
+  # job's own, each scanned by its digest. Nothing is published.
   images:
     name: Production image (${{ matrix.name }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -76,28 +79,50 @@ jobs:
           - name: frontend
             context: frontend
             dockerfile: frontend/Dockerfile
+    services:
+      registry:
+        image: registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+        ports:
+          - 127.0.0.1:5000:5000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # BuildKit pinned by digest, on the runner's network so it reaches the
+      # job's registry. Its image carries the QEMU emulator it builds arm64
+      # under, so nothing is installed on the runner for it.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build the image a release would publish
+        with:
+          driver-opts: |
+            network=host
+            image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+      # One build of both platforms, with no cache, so it takes the
+      # distribution's security updates of its day, into the job's registry.
+      - name: Build both platforms into the job's registry
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
           target: production
-          platforms: linux/amd64
-          load: true
-          tags: slink-scan:${{ matrix.name }}
-      # The same scan, with the same settings, as release.yml's before it
-      # publishes (a test holds the two together).
-      - name: Scan it
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: slink-scan:${{ matrix.name }}
-          format: table
-          exit-code: "1"
-          ignore-unfixed: true
-          severity: CRITICAL,HIGH
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: localhost:5000/slink-${{ matrix.name }}:candidate
+          no-cache: true
+          sbom: true
+          provenance: mode=max
+      # Each platform's image, read from the job's registry by the build's
+      # digest: exactly what is published. Trivy runs as a container pinned by
+      # digest, given nothing of the runner's but the host network, to reach
+      # the registry: no file, no variable, no token. It fetches its
+      # vulnerability database afresh each time, and a fixable critical or high
+      # finding fails the step.
+      - name: Scan the amd64 image
+        env:
+          IMAGE: localhost:5000/slink-${{ matrix.name }}@${{ steps.build.outputs.digest }}
+        run: docker run --rm --network host aquasec/trivy:0.70.0@sha256:be1190afcb28352bfddc4ddeb71470835d16462af68d310f9f4bca710961a41e image --platform linux/amd64 --image-src remote --exit-code 1 --ignore-unfixed --severity CRITICAL,HIGH "$IMAGE"
+      - name: Scan the arm64 image
+        env:
+          IMAGE: localhost:5000/slink-${{ matrix.name }}@${{ steps.build.outputs.digest }}
+        run: docker run --rm --network host aquasec/trivy:0.70.0@sha256:be1190afcb28352bfddc4ddeb71470835d16462af68d310f9f4bca710961a41e image --platform linux/arm64 --image-src remote --exit-code 1 --ignore-unfixed --severity CRITICAL,HIGH "$IMAGE"
