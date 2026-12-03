@@ -1,0 +1,1 @@
+PyYAML==6.0.3  # scripts/workflow_pins.py reads the workflows with it, in a job of its own (docs/DELIVERY.md, "Action pins")
