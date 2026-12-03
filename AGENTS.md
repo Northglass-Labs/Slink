@@ -29,7 +29,7 @@ rest of the repository.
 | Path | What it holds |
 |---|---|
 | `backend/` | FastAPI app (`app/`), Alembic migrations, tests, `requirements*.in` and the hash locks pip-compile makes of them (`requirements*.txt`) |
-| `frontend/` | React app (`src/`), its tests, and `scripts/` for the npm audit and install-script checks |
+| `frontend/` | React app (`src/`), its tests, and `scripts/` for the npm audit, install-script and command checks |
 | `deploy/` | Kustomize and Helm manifests |
 | `scripts/` | Backup and restore, and `workflow_pins.py` (the action pins check) with its own hash lock |
 | `.github/` | CI, the daily audit, the release, Dependabot, and `workflow-pins.json` |
@@ -70,7 +70,13 @@ python scripts/workflow_pins.py
   lock does not satisfy its sources. Installs are wheels only
   (`--only-binary :all:`).
 - **npm dependencies:** install with `npm ci --ignore-scripts`. A new package
-  that declares an install script fails a test until a person decides.
+  that declares an install script fails a test until a person decides. A
+  package that installs a command named like `node`, a shell, a package
+  manager, `env`, `git`, Python or a toolchain command fails CI unless
+  `frontend/scripts/command-owners.json` lists every name it goes by (its
+  recorded name and its folder) as an owner; CI runs that check,
+  `node scripts/commands.mjs` in `frontend/`, right after the install and
+  before npm runs anything (docs/DELIVERY.md, "Commands packages install").
 - **Workflows:** pin every action to a commit with its full version in a
   comment, list it in `.github/workflow-pins.json` with a minimum version, and
   grant each job the least the token needs. A job whose token can write or

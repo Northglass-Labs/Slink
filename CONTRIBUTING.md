@@ -61,10 +61,13 @@ npm test         # vitest (happy-dom); CI runs it too
 npm run audit    # known vulnerabilities: any in what ships, high or critical in a tool
 ```
 
-Installs run with install scripts off. Only `fsevents`, a macOS file watcher,
-declares one, and nothing needs it to run; `package.json`'s `installScripts`
-lists it, and a test fails when the lockfile gains another, for a person to
-decide.
+Installs run with install scripts off, and `node scripts/commands.mjs` fails
+when a package installs a command named like `node`, a shell, a package
+manager or a toolchain command it does not own (docs/DELIVERY.md, "Commands
+packages install"); CI runs it right after the install. Only `fsevents`, a
+macOS file watcher, declares an install script, and nothing needs it to run;
+`package.json`'s `installScripts` lists it, and a test fails when the lockfile
+gains another, for a person to decide.
 
 ### Dependency locks
 

@@ -271,14 +271,36 @@ and takes Python 3.12 from it.
   five each. `action-tags` and `merge-dependabot` re-pinned.
 - Tests first: red 24 failed, 5 errors, 151 passed.
 
+## Commands packages install (2026-12-03, branch `chore/bin-shadowing`)
+
+The bypass review's sweep across the npm repositories, ported with all of
+its later rounds: npm links each package's `bin` into `node_modules/.bin`,
+first on `PATH` for every npm script, so a dependency whose only feature is
+`bin: { node: "shim.sh" }` runs in Node's place in `npm run build`, in CI
+and in the frontend image's build, with no install script.
+
+- `frontend/scripts/lib/commands.mjs`: every tracked lockfile's entries, at
+  any depth; `node`, the package managers, shells, `env`, `git` and Python
+  fail, and `eslint`, `rolldown`, `tsc`, `vite` and `vitest` fail from any
+  package but their owner in `frontend/scripts/command-owners.json`. Names
+  are read as npm links them (`path.basename`) and as macOS finds them
+  (Unicode case folding), without a Windows launcher's extension; every name
+  an entry goes by, its recorded name and its folder, must be an owner.
+- CI runs it as `node scripts/commands.mjs` in `frontend/`, its own step
+  right after `npm ci --ignore-scripts`, before npm can run anything (npm
+  starts every script through `sh`, which a package could shadow).
+- The merge job holds an update that adds or changes a `bin`, "(a new or
+  changed command)", and the summary names it. Re-pinned.
+- Tests first: red, the command tests could not load the module and 4
+  workflow tests failed (3 passed); green, 341 workflow tests and the
+  frontend's 60.
 
 ## Next
 
-- #77 merged as `0345a93`, and #78 and #80 after it. Review, then merge the
-  pip-compile pull request, #79 (a maintainer's call). Dependabot then
-  rebases or replaces its open pip pull request (#75) in the new layout.
-- Then a follow-up with the reviewers' residuals: Trivy's version, the image
-  pins Dependabot cannot see, the lock parser's line separators, pip-audit
-  in an environment of its own, and the correctness review's test gaps.
+- #81 (pip-compile) merged as `4109363`; #85 (the reviewers' residuals) is
+  in review. This pull request and #85 both re-pin the merge job, so the
+  second to merge is rebased and re-pinned on a fresh branch.
+- Then a small pull request aligning Compose's PostgreSQL with the 16 that
+  CI tests and `deploy/k8s` ships.
 - Stale branches from merged or closed pull requests remain on GitHub; the
   maintainers decide whether to delete them.
