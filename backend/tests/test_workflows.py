@@ -1247,6 +1247,7 @@ def update_for(dependabot, ecosystem, directory):
 
 def test_dependabot_covers_every_ecosystem_that_ships(dependabot):
     assert sorted((entry["package-ecosystem"], entry["directory"]) for entry in dependabot) == [
+        ("docker", "/.github/images"),
         ("docker", "/backend"),
         ("docker", "/frontend"),
         ("docker-compose", "/"),
@@ -1317,6 +1318,61 @@ def test_dependabot_keeps_the_holds_ci_depends_on(dependabot):
     assert update_for(dependabot, "docker", "/backend")["ignore"] == [
         {"dependency-name": "python", "update-types": ["version-update:semver-major", "version-update:semver-minor"]}
     ]
+    # CI tests PostgreSQL 16, which the Kubernetes manifest ships: a new major moves with both in one reviewed change.
+    assert update_for(dependabot, "docker", "/.github/images")["ignore"] == [
+        {"dependency-name": "postgres", "update-types": ["version-update:semver-major"]}
+    ]
+
+
+# Any image named with a tag and a digest: a service, a builder option, a `docker run`, a manifest's container.
+PINNED_IMAGE = re.compile(r"(?<![\w./@:-])(?P<name>[a-z0-9][a-z0-9._/-]*):(?P<tag>[A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}")
+
+
+def watched_images():
+    """The images .github/images/Dockerfile names, by name: what Dependabot's docker entry for it proposes updates to."""
+    found = {}
+    for line in (ROOT / ".github" / "images" / "Dockerfile").read_text().splitlines():
+        if line == "" or line.startswith("#"):
+            continue
+        parts = line.split()
+        assert len(parts) == 4 and parts[0] == "FROM" and parts[2] == "AS", line
+        match = PINNED_IMAGE.fullmatch(parts[1])
+        assert match and match["name"] not in found, line
+        found[match["name"]] = parts[1]
+    return found
+
+
+def test_every_image_a_workflow_or_manifest_runs_is_one_dependabot_watches(dependabot):
+    # The reviewers' residual: Dependabot reads a Dockerfile's FROM lines, not an image a workflow names as a service,
+    # a builder option or in `docker run` (Trivy, BuildKit, the release's registry, CI's PostgreSQL), nor one a
+    # Kubernetes manifest runs, so those pins would never move. .github/images/Dockerfile names each, and nothing
+    # builds it; Dependabot proposes each new tag and digest there daily, and this fails that pull request until every
+    # workflow and manifest names the same, which a person moves after review (re-pinning the release job).
+    assert update_for(dependabot, "docker", "/.github/images")["schedule"] == {"interval": "daily"}
+    watched = watched_images()
+    used = set()
+    paths = [*(ROOT / ".github" / "workflows").glob("*.yml"), *(ROOT / "deploy").rglob("*.yaml"), *(ROOT / "deploy").rglob("*.yml")]
+    for path in sorted(paths):
+        for match in PINNED_IMAGE.finditer(path.read_text()):
+            used.add(match["name"])
+            assert watched.get(match["name"]) == match.group(0), (path.relative_to(ROOT).as_posix(), match.group(0))
+    # Nothing named there that nothing runs, so a stale line cannot pass for a watched pin.
+    assert sorted(watched) == sorted(used) == ["aquasec/trivy", "moby/buildkit", "postgres", "registry"]
+
+
+@pytest.mark.parametrize(
+    "text, names",
+    [
+        ("image: registry:3@sha256:" + "a" * 64, ["registry"]),
+        ("image=moby/buildkit:v0.35.1@sha256:" + "b" * 64, ["moby/buildkit"]),
+        ("docker run --rm --network host aquasec/trivy:0.77.0@sha256:" + "c" * 64 + " image", ["aquasec/trivy"]),
+        ("image: postgres:16-alpine@sha256:" + "d" * 64, ["postgres"]),
+        ("uses: actions/checkout@" + "e" * 40 + " # v7.0.1", []),
+        ("SOURCE: localhost:5000/slink-${{ matrix.name }}@${{ steps.build.outputs.digest }}", []),
+    ],
+)
+def test_reads_an_image_pinned_by_tag_and_digest_wherever_a_workflow_names_it(text, names):
+    assert [match["name"] for match in PINNED_IMAGE.finditer(text)] == names
 
 
 def test_actions_updates_come_grouped_and_wait_for_review(dependabot):
