@@ -22,17 +22,48 @@ updates:
       interval: daily
     cooldown:
       default-days: 3
-    open-pull-requests-limit: 5
-    # Dependabot edits requirements*.txt but cannot regenerate the hash locks
-    # CI and the images install, so these pull requests fail CI until someone
-    # regenerates the locks on them (CONTRIBUTING.md, "Dependency locks").
+    open-pull-requests-limit: 10
+    # Dependabot edits requirements*.in and compiles both hash locks again
+    # with pip-compile, keeping the header of each, whose Python version and
+    # options it reads (docs/DELIVERY.md, "Python hash locks"). Each
+    # dependency joins the first group it matches; a group of at most five
+    # keeps a description from being cut short, which the merge job leaves
+    # for review.
     groups:
+      web:
+        patterns: ["fastapi", "starlette", "anyio", "uvicorn", "python-multipart"]
+        update-types: ["minor", "patch"]
+      data:
+        patterns: ["sqlalchemy", "asyncpg", "alembic", "apscheduler"]
+        update-types: ["minor", "patch"]
+      clients:
+        patterns: ["httpx", "httpcore", "slowapi", "prometheus-fastapi-instrumentator", "structlog"]
+        update-types: ["minor", "patch"]
+      auth:
+        patterns: ["pyjwt", "bcrypt", "pydantic-settings"]
+        update-types: ["minor", "patch"]
+      tests:
+        patterns: ["pytest", "pytest-*"]
+        update-types: ["minor", "patch"]
+      checks:
+        patterns: ["ruff", "bandit", "pip-audit"]
+        update-types: ["minor", "patch"]
       backend-minor-patch:
         patterns: ["*"]
         update-types: ["minor", "patch"]
       backend-major:
         patterns: ["*"]
         update-types: ["major"]
+
+  # The pins check's own lock (scripts/requirements.txt, PyYAML). Proposed
+  # like the rest, but the merge job never merges it: it runs in the job that
+  # checks every workflow, so a person reviews each update.
+  - package-ecosystem: pip
+    directory: /scripts
+    schedule:
+      interval: daily
+    cooldown:
+      default-days: 3
 
   - package-ecosystem: npm
     directory: /frontend

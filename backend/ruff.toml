@@ -1,6 +1,6 @@
 # The rules this project has always linted with: Ruff's long-standing defaults,
 # pycodestyle's E4, E7 and E9 and all of Pyflakes. Ruff 0.17, the version
-# requirements-dev.txt declares, selects many more by default, which would fail
+# requirements-dev.in declares, selects many more by default, which would fail
 # CI on some 300 findings in existing code; adopting the wider set is its own
 # change, not a side effect of a version bump.
 [lint]

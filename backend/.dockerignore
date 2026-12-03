@@ -2,8 +2,6 @@
 !Dockerfile
 !requirements.txt
 !requirements-dev.txt
-!requirements.lock
-!requirements-dev.lock
 !entrypoint.sh
 !alembic.ini
 !alembic/
