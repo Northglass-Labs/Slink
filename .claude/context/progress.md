@@ -190,6 +190,10 @@ first (red: 24 failed, 262 passed; green: 286):
   and comment lines skipped, lines end only at a newline, its directive
   rules), and a mount's options are an allowlist of characters ending at a
   space, a tab or the instruction's end.
+- Correctness delta (2026-12-03): a byte-order mark before `# syntax=` hid
+  it, and `// syntax=` was not read (BuildKit's DetectSyntax drops the mark
+  and reads both comments); red 5 failed, 116 passed; green 315. Tests where
+  the character ban alone refuses a cache mount (shown to fail without it).
 
 ## Next
 

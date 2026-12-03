@@ -147,7 +147,11 @@ with a space and ended an instruction at a blank line, while BuildKit joins
 with nothing inserted, skips blank and comment lines, and keeps a mount's
 last type. The reader now follows BuildKit's parser line for line (lines end
 only at a newline, Go's whitespace, its directive rules), and a mount's
-options are an allowlist of characters.
+options are an allowlist of characters. The correctness delta added two: a
+byte-order mark before `# syntax=evil/frontend` hid it from the syntax check,
+and BuildKit also reads `// syntax=`, so syntax lines are now read after
+the mark, with either comment; and tests where the character ban alone
+refuses a cache mount (`$A`, quotes, a backtick, a backslash).
 
 ## Consequences
 

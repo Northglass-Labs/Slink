@@ -494,15 +494,21 @@ DIGEST = "0123456789abcdef" * 4
 
 
 # A `# syntax=` directive picks the image that parses and runs the build, which could mount anything (the round-3
-# review): only docker/dockerfile, pinned by digest. Directive names are read in any letter case, and every line that
-# looks like one is held, wherever it is.
-SYNTAX_LINE = re.compile(r"^#\s*syntax\s*=\s*(.*?)\s*$", re.I | re.M)
+# review): only docker/dockerfile, pinned by digest. BuildKit's DetectSyntax drops a byte-order mark and a #! line,
+# then reads the directives with `#`, or `//`, as the comment (the correctness delta). Here every line that looks like
+# one, with either comment, in any letter case, trimmed of leading whitespace, is held, wherever it is.
+SYNTAX_LINE = re.compile(r"(?:#|//)[\t\n\f\r ]*syntax[\t\n\f\r ]*=[\t\n\f\r ]*(.*?)[\t\n\f\r ]*", re.I)
 ALLOWED_FRONTEND = re.compile(r"(?:docker\.io/)?docker/dockerfile(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}")
 
 
 def syntax_problems(text):
-    """The `# syntax=` lines of a Dockerfile that name anything but docker/dockerfile pinned by digest."""
-    return [line for line in SYNTAX_LINE.findall(text) if not ALLOWED_FRONTEND.fullmatch(line)]
+    """The syntax lines of a Dockerfile that name anything but docker/dockerfile pinned by digest."""
+    found = []
+    for line in text.removeprefix(chr(0xFEFF)).split("\n"):
+        match = SYNTAX_LINE.fullmatch(line.rstrip("\r").lstrip(GO_SPACE))
+        if match and not ALLOWED_FRONTEND.fullmatch(match.group(1)):
+            found.append(match.group(1))
+    return found
 
 
 @pytest.mark.parametrize(

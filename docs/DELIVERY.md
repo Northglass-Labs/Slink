@@ -251,8 +251,10 @@ too.
   instruction are skipped; the escape character is a backslash, or the one
   a `# escape=` directive at the top names (directives end at the first
   line that is not one); keys and types in any letter case.
-- A `# syntax=` line names only `docker/dockerfile` pinned by digest: the
-  frontend image runs inside the build.
+- A syntax directive names only `docker/dockerfile` pinned by digest: the
+  frontend image runs inside the build. It is read as BuildKit reads it,
+  after a byte-order mark or a `#!` line, with `#` or `//` as the comment;
+  every such line in a build file is held, wherever it is.
 
 The reviews of this pull request passed the publishing token into an image
 build four times with every check passing: through `secrets`; with a new
