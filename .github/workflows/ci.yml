@@ -236,6 +236,29 @@ jobs:
           tar -xzf "$archive" -C /tmp gitleaks
           chmod 0555 /tmp/gitleaks
           /tmp/gitleaks version
+      # A pull request's checkout is its own merge, and gitleaks reads
+      # .gitleaks.toml and .gitleaksignore from it: with its own, a pull
+      # request could allowlist the secret it brings. So both scans use the
+      # base's, each removed if the base has none (gitleaks' defaults then).
+      # Removed first, so a link in their place is replaced, never written
+      # through. Both scans also ignore gitleaks:allow comments, on every
+      # event. A reviewed finding's entry goes in .gitleaksignore through a
+      # pull request of its own, merged first.
+      - name: Take the scan rules from the base (pull requests)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if ! [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=Secret scan not run::A pull request's base must be a full commit, not '$BASE_SHA'."
+            exit 1
+          fi
+          for rules in .gitleaksignore .gitleaks.toml; do
+            rm -f "$rules"
+            if git cat-file -e "$BASE_SHA:$rules" 2> /dev/null; then
+              git show "$BASE_SHA:$rules" > "$rules"
+            fi
+          done
       # gitleaks reads the history through git log -p, and git applies
       # attributes to what it prints: a `*.py -diff` or `binary` line would
       # make a file's diff "Binary files differ", unscanned. So the scan
@@ -266,9 +289,9 @@ jobs:
             echo "::error title=Secret scan not run::$(git version) applies working-tree .gitattributes despite GIT_ATTR_SOURCE ($applied): it needs git 2.41 or later."
             exit 1
           fi
-          /tmp/gitleaks git --redact --verbose .
+          /tmp/gitleaks git --redact --verbose --ignore-gitleaks-allow .
       - name: Scan current tree and untracked build inputs
-        run: /tmp/gitleaks dir --redact --verbose .
+        run: /tmp/gitleaks dir --redact --verbose --ignore-gitleaks-allow .
 
   # Every action is pinned to a commit with its version in a comment, and the
   # pins (.github/workflow-pins.json) leave the commit out, so a Dependabot
