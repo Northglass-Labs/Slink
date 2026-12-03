@@ -16,25 +16,36 @@ def read(path: str) -> str:
     return (ROOT / path).read_text()
 
 
-# What the public agent and delivery docs must never hold: a home directory or
-# other local path, a personal mail address, or a private network address.
+# What no public doc may hold: a home directory, an agent's scratch folder or other
+# local path, a private network address or name, or a mail address but the
+# project's contact, GitHub's noreply addresses and example placeholders.
 PRIVATE_DETAIL = re.compile(
-    r"/Users/|/home/[a-z]|~/|[A-Za-z]:\\Users|"
-    r"[\w.+-]+@(?:gmail|googlemail|icloud|me|mac|outlook|hotmail|live|yahoo|proton|protonmail)\.\w+|"
-    r"\b192\.168\.\d|\b10\.\d+\.\d+\.\d+|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|\.ts\.net\b|"
-    r"\.local\b(?![.-])",
+    r"/Users/|/home/[a-z]|~/|\$HOME/|\$\{HOME\}|/private/tmp/|/private/var/|/var/folders/|[A-Za-z]:\\Users|"
+    r"\b192\.168\.\d|\b10\.\d+\.\d+\.\d+|\b172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|"
+    r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|\bfd7a:115c:a1e0:|"
+    r"\.ts\.net\b|\.home\.arpa\b|\.(?:local|lan|internal)\b(?![.-])",
+    re.IGNORECASE,
+)
+MAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+ALLOWED_MAIL = re.compile(
+    r"hello@northglass\.io|[A-Za-z0-9._%+-]+@users\.noreply\.github\.com|[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)*example\.(?:com|org|net)",
     re.IGNORECASE,
 )
 
 
-def public_docs():
-    return [
-        ROOT / "AGENTS.md",
-        ROOT / "CLAUDE.md",
-        ROOT / ".claude/context/progress.md",
-        ROOT / "docs/DELIVERY.md",
-        *sorted((ROOT / "docs/adr").glob("*.md")),
-    ]
+def private_details(text):
+    found = [match.group(0) for match in PRIVATE_DETAIL.finditer(text)]
+    found += [match.group(0) for match in MAIL.finditer(text) if not ALLOWED_MAIL.fullmatch(match.group(0))]
+    return found
+
+
+def tracked_docs():
+    """Every Markdown file the repository tracks; outside a Git checkout, every one under the root but build output."""
+    listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z", "--", "*.md"], capture_output=True, text=True, check=False)
+    if listed.returncode == 0 and listed.stdout:
+        return [ROOT / name for name in listed.stdout.split("\0") if name]
+    skipped = {"node_modules", ".venv", ".git", "dist", ".pytest_cache"}
+    return [path for path in ROOT.rglob("*.md") if not skipped & set(path.relative_to(ROOT).parts)]
 
 
 def test_agent_instructions_delivery_doc_and_progress_record_are_in_the_tree():
@@ -51,10 +62,12 @@ def test_agent_instructions_delivery_doc_and_progress_record_are_in_the_tree():
     assert "!.claude/context/progress.md" in gitignore
 
 
-def test_public_agent_and_delivery_docs_hold_no_private_details():
-    for path in public_docs():
-        found = PRIVATE_DETAIL.search(path.read_text())
-        assert found is None, f"{path.relative_to(ROOT)}: {found.group(0) if found else ''}"
+def test_no_tracked_doc_holds_a_private_detail():
+    docs = tracked_docs()
+    names = {path.relative_to(ROOT).as_posix() for path in docs}
+    assert {"AGENTS.md", "CLAUDE.md", "README.md", "CONTRIBUTING.md", "docs/DELIVERY.md", ".claude/context/progress.md"} <= names
+    found = {path.relative_to(ROOT).as_posix(): private_details(path.read_text()) for path in docs}
+    assert {name: details for name, details in found.items() if details} == {}
 
 
 @pytest.mark.parametrize(
@@ -62,18 +75,38 @@ def test_public_agent_and_delivery_docs_hold_no_private_details():
     [
         "see /Users/someone/Projects/x",
         "mail someone@gmail.com",
+        "write to someone@company.co.uk",
         "ssh 192.168.0.10",
         "host dev.tail1234.ts.net",
         "files in ~/Projects",
         "the box at 100.101.102.103",
+        "an agent's /private/tmp/claude-501/scratch file",
+        "macOS's /var/folders/ab/xyz/T file",
+        "under $HOME/Projects",
+        "under ${HOME}/Projects",
+        "the bridge at 172.20.1.5",
+        "tailnet fd7a:115c:a1e0::1",
+        "nas.home.arpa",
+        "router.lan",
+        "db.internal",
     ],
 )
 def test_the_private_detail_check_finds_what_it_is_for(text):
-    assert PRIVATE_DETAIL.search(text)
+    assert private_details(text)
 
 
-def test_the_private_detail_check_passes_the_projects_public_contact():
-    assert PRIVATE_DETAIL.search("hello@northglass.io, https://github.com/Northglass-Labs/Slink") is None
+@pytest.mark.parametrize(
+    "text",
+    [
+        "hello@northglass.io, https://github.com/Northglass-Labs/Slink",
+        "12345+someone@users.noreply.github.com",
+        "admin@example.com and ops@mail.example.org",
+        "172.15.0.1 and 172.32.0.1 are public",
+        "the CLAUDE.local.md file",
+    ],
+)
+def test_the_private_detail_check_passes_what_is_public(text):
+    assert private_details(text) == []
 
 
 def test_sensitive_runtime_outputs_and_local_environments_are_ignored():
@@ -180,6 +213,33 @@ def test_each_hash_lock_satisfies_what_its_requirements_declare(source, lock_nam
             if not versions or not all(requirement.specifier.contains(version, prereleases=True) for version, _ in versions):
                 unsatisfied.append(f"{requirement} (locked: {', '.join(version for version, _ in versions) or 'nothing'})")
     assert unsatisfied == [], f"{lock_name} does not satisfy {', '.join(sources)}: {'; '.join(unsatisfied)}"
+
+
+def unhashed_entries(text):
+    """The entries of a hash lock with no sha256 hash of their own: each is a block from its `name==version` line to
+    the next."""
+    blocks = re.split(r"\n(?=[A-Za-z0-9])", text)
+    entries = [block for block in blocks if re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[^\]]*\])?==\S", block)]
+    return [block.split()[0] for block in entries if not re.search(r"^\s+--hash=sha256:[0-9a-f]{64}\b", block, re.M)]
+
+
+def test_the_hash_check_names_an_entry_without_one():
+    hashed = "    --hash=sha256:" + "a" * 64 + "\n"
+    text = "# header\nalpha==1.0 \\\n" + hashed + "    # via x\nbeta==2.0\n    # via y\ngamma[extra]==3.0 \\\n" + hashed
+    assert unhashed_entries(text) == ["beta==2.0"]
+
+
+@pytest.mark.parametrize("lock_name", ["requirements.lock", "requirements-dev.lock"])
+def test_every_locked_package_carries_its_hashes(lock_name):
+    # --require-hashes refuses an unhashed entry only at install time; this names it first.
+    assert locked_versions(lock_name), lock_name
+    assert unhashed_entries(read(f"backend/{lock_name}")) == []
+
+
+def test_the_dockerfiles_mount_no_secret_or_ssh_agent():
+    # The #70 review passed the release's token into the image build with RUN --mount=type=secret.
+    for dockerfile in ("backend/Dockerfile", "frontend/Dockerfile"):
+        assert not re.search(r"--mount=[^\n]*type=(?:secret|ssh)", read(dockerfile)), dockerfile
 
 
 def test_the_development_lock_pins_what_production_ships():

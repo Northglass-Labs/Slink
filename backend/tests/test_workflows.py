@@ -368,6 +368,7 @@ PACKAGE = {
         "@vitejs/plugin-react": "^6.3.0",
         "eslint": "^10.0.0",
         "tiny-lib": "^1.0.0",
+        "typescript": "~6.0.3",
         "vite": "^8.3.8",
         "vitest": "^5.1.0",
     },
@@ -401,6 +402,7 @@ BEFORE = {
     "node_modules/eslint": at("10.15.0", dependencies={"cross-spawn": "^7.0.6"}),
     "node_modules/cross-spawn": at("7.0.6"),
     "node_modules/tiny-lib": at("1.0.0", dependencies={"picomatch": "^4.0.0"}),
+    "node_modules/typescript": at("6.0.3"),
 }
 
 
@@ -489,6 +491,12 @@ def test_names_each_toolchain_package_that_moved_at_any_depth(toolchain):
 
 
 @requires_jq
+def test_holds_typescript_which_type_checks_every_image_build(toolchain):
+    # The #70 review: `tsc -b && vite build` runs TypeScript in every image build, and 6.0.3 to 6.0.4 would merge.
+    assert toolchain({**BEFORE, "node_modules/typescript": at("6.0.4")}) == "toolchain=typescript\n"
+
+
+@requires_jq
 def test_holds_every_indirect_update(toolchain):
     # A security update skips the cooldown and names only the indirect package it bumps.
     assert toolchain({**BEFORE, "node_modules/cross-spawn": at("7.1.2")}) == "toolchain=cross-spawn (indirect)\n"
@@ -552,11 +560,40 @@ def test_reads_this_repositorys_own_frontend_lockfile(toolchain):
         assert runtime in lockfile["packages"], runtime
         assert toolchain.between(real, bumped(runtime)) == "toolchain=\n", runtime
     assert toolchain.between(real, bumped("node_modules/vite")) == "toolchain=vite\n"
+    assert toolchain.between(real, bumped("node_modules/typescript")) == "toolchain=typescript\n"
     assert toolchain.between(real, bumped("node_modules/picomatch")) == "toolchain=picomatch (run by the toolchain)\n"
     assert toolchain.between(real, bumped("node_modules/cross-spawn")) == "toolchain=cross-spawn (indirect)\n"
 
 
 @requires_jq
+def held_patterns(flows):
+    """The toolchain step's two patterns, roots and named packages, as Python reads them."""
+    run = step(merge_job(flows), id="toolchain")["run"]
+    roots = re.search(r'def roots: \[keys\[\] \| select\(test\("([^"]+)"\)\)\]', run).group(1)
+    named = re.search(r'\| if test\("([^"]+)"\) then \$name', run).group(1)
+    return re.compile(roots), re.compile(named)
+
+
+def test_the_image_build_runs_only_packages_the_merge_job_holds(flows):
+    # The #70 review: `vite build` loads vite.config.ts, which took defineConfig from vitest/config, so Vitest's
+    # config module ran in every production build. The build now loads Vite, its plugins and TypeScript alone, each
+    # held; Vitest reads its own vitest.config.ts. A new import or build step here is held, or this fails.
+    package = json.loads((ROOT / "frontend" / "package.json").read_text())
+    assert package["scripts"]["build"] == "tsc -b && vite build"
+    roots, named = held_patterns(flows)
+    for tool in ("typescript", "vite"):
+        assert roots.search(f"node_modules/{tool}") and named.search(f"node_modules/{tool}"), tool
+    config = (ROOT / "frontend" / "vite.config.ts").read_text()
+    imported = re.findall(r"""^\s*import\b[^'"]*['"]([^'"]+)['"]""", config, re.M)
+    assert imported, "vite.config.ts imports nothing?"
+    for specifier in imported:
+        package_name = "/".join(specifier.split("/")[:2]) if specifier.startswith("@") else specifier.split("/")[0]
+        assert named.search(f"node_modules/{package_name}"), f"vite.config.ts imports {specifier}, which the merge job does not hold"
+    assert "vitest" not in config
+    vitest_config = (ROOT / "frontend" / "vitest.config.ts").read_text()
+    assert "from 'vitest/config'" in vitest_config and "./vite.config" in vitest_config
+
+
 def test_labels_a_held_update_daily_run_with_the_jobs_own_token(flows, tmp_path):
     label = step(merge_job(flows), id="daily-run")
     env = {"GH_TOKEN": "stand-in", "GH_REPO": "example/app", "PR_URL": "https://github.com/example/app/pull/7"}
