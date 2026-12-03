@@ -264,8 +264,6 @@ def dockerfile_instructions(text):
     return instructions
 
 
-# A mount of a secret or of the SSH agent, in any letter case: BuildKit lowercases mount keys and types.
-SECRET_MOUNT = re.compile(r"--mount[=\s]\S*?\btype=(?:secret|ssh)\b", re.I)
 
 
 # In any letter case: BuildKit falls back to a lowercase `dockerfile`, and `file:` takes any name.
@@ -305,9 +303,30 @@ def test_a_build_file_is_named_like_one_in_any_letter_case(name, build):
     assert is_build_file(name) == build, name
 
 
+# The mounts a build may make, by an allowlist: BuildKit expands an ARG in a mount's options and unquotes them (CSV and
+# its word lexer) before it reads the type, so `type=$T` or `type="secret"` is a secret mount to it (the round-3
+# reviews). A `$`, a quote, a backtick or a backslash anywhere in a mount's options fails, and so does a mount without
+# exactly one literal type of cache, bind or tmpfs (BuildKit lowercases keys and types), or one not given as
+# --mount=<options>.
+MOUNT_TYPES = ("cache", "bind", "tmpfs")
+
+
 def mount_problems(instruction):
-    """Every `--mount` in an instruction that is not allowed."""
-    return [match.group(0) for match in SECRET_MOUNT.finditer(instruction)]
+    """Every `--mount` in an instruction that is not a literal cache, bind or tmpfs mount, with why."""
+    problems = []
+    for match in re.finditer(r"--mount(\S*)", instruction, re.I):
+        rest = match.group(1)
+        if not rest.startswith("="):
+            problems.append(f"{match.group(0)}: not given as --mount=<options>")
+            continue
+        options = rest[1:]
+        if re.search(r"[$\"'`\\]", options):
+            problems.append(f"{match.group(0)}: a $, quote, backtick or backslash, which BuildKit expands before it reads the type")
+            continue
+        types = [value for key, _, value in (option.partition("=") for option in options.split(",")) if key.strip().lower() == "type"]
+        if len(types) != 1 or types[0].strip().lower() not in MOUNT_TYPES:
+            problems.append(f"{match.group(0)}: not exactly one type, of {', '.join(MOUNT_TYPES)}")
+    return problems
 
 
 @pytest.mark.parametrize(
@@ -366,9 +385,16 @@ def test_no_build_file_mounts_anything_but_a_literal_cache_bind_or_tmpfs():
 DIGEST = "0123456789abcdef" * 4
 
 
+# A `# syntax=` directive picks the image that parses and runs the build, which could mount anything (the round-3
+# review): only docker/dockerfile, pinned by digest. Directive names are read in any letter case, and every line that
+# looks like one is held, wherever it is.
+SYNTAX_LINE = re.compile(r"^#\s*syntax\s*=\s*(.*?)\s*$", re.I | re.M)
+ALLOWED_FRONTEND = re.compile(r"(?:docker\.io/)?docker/dockerfile(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}")
+
+
 def syntax_problems(text):
     """The `# syntax=` lines of a Dockerfile that name anything but docker/dockerfile pinned by digest."""
-    return []
+    return [line for line in SYNTAX_LINE.findall(text) if not ALLOWED_FRONTEND.fullmatch(line)]
 
 
 @pytest.mark.parametrize(

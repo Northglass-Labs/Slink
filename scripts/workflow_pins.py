@@ -522,14 +522,21 @@ def job_pin_problems(workflows, pins: Pins) -> list:
     return problems
 
 
-def _matrix_values(job: dict, key: str) -> list:
-    """Every value a job's own matrix gives `key`: from `include` entries and from a list under the key."""
-    matrix = (job.get("strategy") or {}).get("matrix") if isinstance(job.get("strategy"), dict) else None
-    if not isinstance(matrix, dict):
-        return []
-    values = [entry[key] for entry in matrix.get("include") or [] if isinstance(entry, dict) and key in entry]
-    listed = matrix.get(key)
-    return values + (listed if isinstance(listed, list) else [])
+def _matrix_values(job: dict, key: str):
+    """(values, problem): what a job's own matrix gives `key`, in every combination. Only a matrix of `include` alone,
+    a list of entries each giving `key`, is read: any other key (a dimension, `exclude`) makes combinations of its own,
+    and one could give no context, which the build action fills from Git with the job's token (the round-3 review)."""
+    strategy = job.get("strategy")
+    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+    include = matrix.get("include") if isinstance(matrix, dict) else None
+    if not isinstance(matrix, dict) or set(matrix) != {"include"} or not isinstance(include, list) or not include:
+        return [], (
+            f"takes its context from the matrix value {key}, but the job's matrix is not `include` alone, a list of "
+            "entries each giving it: another key makes combinations of its own, and one could have no context"
+        )
+    if not all(isinstance(entry, dict) and key in entry for entry in include):
+        return [], f"takes its context from the matrix value {key}, which an entry of the job's matrix does not give"
+    return [entry[key] for entry in include], ""
 
 
 def _context_problem(value, root: Path):
@@ -539,15 +546,23 @@ def _context_problem(value, root: Path):
     parts = [part for part in value.split("/") if part not in ("", ".")]
     if ".." in parts:
         return f"its context {json.dumps(value)} leaves this repository"
-    if not (Path(root) / Path(*parts) if parts else Path(root)).is_dir():
-        return f"its context {json.dumps(value)} is no directory in this repository"
+    # Each component read with lstat: is_dir() follows a link, and the build's walker resolves the context's root, so a
+    # tracked link out of the checkout would hand the build whatever it points at (the round-3 review).
+    current = Path(root)
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            return f"its context {json.dumps(value)} passes through a symbolic link, {json.dumps(part)}, which the build would follow"
+        if not current.is_dir():
+            return f"its context {json.dumps(value)} is no directory in this repository"
     return ""
 
 
 def build_input_problems(workflows, root: Path = ROOT) -> list:
-    """docker/build-push-action, in every workflow: an explicit path context in this repository (a matrix value read
-    from the job's own matrix), and no input that carries a secret, an SSH agent, a value or the job's token into the
-    image build. Inputs are read in any letter case, as GitHub reads them."""
+    """docker/build-push-action, in every workflow: an explicit context that is a directory of this repository, with
+    no symbolic link on the way (a matrix value only from an `include`-only matrix whose every entry gives one), and no
+    input that carries a secret, an SSH agent, a value or the job's token into the image build. Inputs are read in any
+    letter case, as GitHub reads them."""
     problems = []
     for workflow in workflows:
         for name, job in (workflow.value.get("jobs") or {}).items():
@@ -572,9 +587,9 @@ def build_input_problems(workflows, root: Path = ROOT) -> list:
                     continue
                 for context in contexts:
                     matrix = MATRIX_VALUE.fullmatch(context.strip()) if isinstance(context, str) else None
-                    values = _matrix_values(job, matrix.group(1)) if matrix else [context]
-                    if matrix and not values:
-                        problems.append(f"{where} takes its context from the matrix value {matrix.group(1)}, which the job's matrix does not give")
+                    values, problem = _matrix_values(job, matrix.group(1)) if matrix else ([context], "")
+                    if problem:
+                        problems.append(f"{where} {problem}")
                     for value in values:
                         what = _context_problem(value, root)
                         if what:

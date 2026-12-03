@@ -208,6 +208,9 @@ def test_every_file_an_image_build_reads_is_one_the_mount_check_reads(flows):
         for path in values("file") or [f"{context}/Dockerfile" for context in values("context")]:
             path = str(path).removeprefix("./")
             assert is_build_file(path) and path in tracked, (name, job_name, path)
+            # No symbolic link on the way, as for a context: the build would read whatever it points at.
+            parts = path.split("/")
+            assert not any((ROOT / "/".join(parts[: i + 1])).is_symlink() for i in range(len(parts))), (name, job_name, path)
             seen += 1
     assert seen, "no image build found?"
 

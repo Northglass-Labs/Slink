@@ -122,6 +122,24 @@ These checks stay a best-effort layer behind review: the real protection
 for publishing is the owner's `release` environment with a required
 reviewer, and the tag rules (`docs/DELIVERY.md`, "Known gaps").
 
+## Review, round 3
+
+Correctness approved round 2; the bypass review held on three cheap gaps,
+each a real bypass: a matrix dimension beside `include` (`name: [api,
+frontend, docs]`) left the `docs` combination with no context, so the
+action built from Git with the job's token, and `--print` blessed it; mounts
+written `type=$T`, `${T}`, `--mount=$M` or `type="secret"`, which BuildKit
+expands or unquotes before reading the type; and a tracked symlink as the
+context, which `is_dir()` followed. Fixed test first, each reviewer's case
+red first: a context from the matrix needs an `include`-only matrix whose
+every entry gives one; each context component is read with `lstat`; the
+mount check is an allowlist (a literal `cache`, `bind` or `tmpfs`, and no
+`$`, quote, backtick or backslash); and a `# syntax=` line may name only
+`docker/dockerfile` pinned by digest. The coordinator set this as the last
+design round: after it, a hold needs a concrete bypass of the rules in
+`docs/DELIVERY.md` ("What reaches an image build"); the rest is the
+documented residual behind the owner's `release` environment.
+
 ## Consequences
 
 - A passing frontend patch or minor update reaches `main` with nobody

@@ -161,6 +161,29 @@ build-file names):
   behind review, and that the release environment's reviewer and the tag
   rules are the real protection.
 
+## Review round 3 (2026-12-03)
+
+Correctness approved round 2; the bypass review held on three cheap gaps,
+each with a working bypass. Fixed test first, every reviewer's case red
+first (red: 24 failed, 262 passed; green: 286):
+
+- A matrix context needs an `include`-only matrix whose every entry gives
+  one (`name: [api, frontend, docs]` above `include` left `docs` without a
+  context, and `--print` had blessed it).
+- Each context component is read with `lstat`: no symbolic link (a tracked
+  `web -> ../../..` passed `is_dir()`).
+- The mount check is an allowlist: a literal `cache`, `bind` or `tmpfs`,
+  one type, no `$`, quote, backtick or backslash (`type=$T`, `${T}`, `$M`,
+  `type="secret"` passed).
+- A `# syntax=` line may name only `docker/dockerfile` pinned by digest; no
+  file a build names sits behind a symbolic link.
+- Guard tests: existing contexts outside the repository (`..`,
+  `backend/..`, `/`, `/usr`, `backend//app`), and permissions as null, a
+  list, a number, `Write` or `Write-All`, all fail closed.
+- DELIVERY.md lists the rules in one place ("What reaches an image build").
+  The coordinator set this as the last design round: a further hold needs
+  a concrete bypass of those rules.
+
 ## Next
 
 - Review, then merge pull request #70 (a maintainer's call).

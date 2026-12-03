@@ -46,10 +46,11 @@ environment, and the publishing one holds a token that can write packages,
 attestations and the release), so each is pinned whole by its digest
 ("Action pins", below): any change to one fails CI until a maintainer reviews
 it and pins it again. In every workflow, `docker/build-push-action` builds a
-directory of this repository named as its `context`, and is never given
-`secrets`, `secret-envs`, `secret-files`, `build-args`, `ssh` or
-`github-token`; and no Dockerfile, Containerfile or `*.Dockerfile` in the
-repository mounts a secret or an SSH agent. So these workflows hand neither a
+directory of this repository named as its `context`, with no symbolic link on
+the way, and is never given `secrets`, `secret-envs`, `secret-files`,
+`build-args`, `ssh` or `github-token`. Every build file in the repository
+mounts only a literal `cache`, `bind` or `tmpfs`, and names no build frontend
+but `docker/dockerfile` pinned by digest. So these workflows hand neither a
 secret nor the job's token to an image build. The action would otherwise do
 it by itself: with no context, `{{defaultContext}}` or a Git context it
 builds from Git and passes the job's token into the build as the
@@ -221,18 +222,39 @@ any value does, and fails CI until a maintainer reviews the whole job and
 pins it again: `python scripts/workflow_pins.py --print` prints every pin as
 the workflows stand, and none while any rule is broken, so a re-pin cannot
 bless what the rules refuse. A pin for a job that no longer exists fails
-too. No workflow gives `docker/build-push-action` a context other than a
-path in this repository (a matrix value is read from the job's own matrix),
-or `secrets`, `secret-envs`, `secret-files`, `build-args`, `ssh` or
-`github-token`, in any letter case. The reviews of this pull request passed
-the publishing token into an image build twice with every check passing:
-first through `secrets`, then with a new workflow that built
-`{{defaultContext}}:frontend`, so the action passed its own token, and
-mounted it with `RUN --mount=type=Secret`. The mount check reads every file
-named like a Dockerfile or Containerfile, in any letter case, and a test
-holds that each file an image build names is one of them. It reads them as
-BuildKit does: continuation lines joined (at the `# escape=` character when
-one is set), mount keys and types in any letter case.
+too.
+
+**What reaches an image build.** These are the rules, held by the pins check
+(the workflows) and by `backend/tests/test_release_hygiene.py` and
+`backend/tests/test_workflows.py` (the build files):
+
+- `docker/build-push-action` takes a `context` that is a directory of this
+  repository: a plain relative path, no `..`, each component a real
+  directory read with `lstat`, so no symbolic link (buildx resolves the
+  context's root, and a tracked link out of the checkout would hand the
+  build the runner's home, the registry login's credential included). A
+  context from the matrix comes only from a matrix of `include` alone whose
+  every entry gives one: another key makes combinations of its own, and one
+  with no context builds from Git with the job's token.
+- It is never given `secrets`, `secret-envs`, `secret-files`, `build-args`,
+  `ssh` or `github-token`, in any letter case.
+- Every `--mount` in every build file (each file named like a Dockerfile or
+  Containerfile, in any letter case, and each file an image build names,
+  none behind a symbolic link) is a literal `cache`, `bind` or `tmpfs`, with
+  exactly one type and no `$`, quote, backtick or backslash in its options:
+  BuildKit expands an `ARG` and unquotes the options before it reads the
+  type. Instructions are read as BuildKit reads them: continuation lines
+  joined (at the `# escape=` character when one is set), keys and types in
+  any letter case.
+- A `# syntax=` line names only `docker/dockerfile` pinned by digest: the
+  frontend image runs inside the build.
+
+The reviews of this pull request passed the publishing token into an image
+build three times with every check passing: through `secrets`; with a new
+workflow that built `{{defaultContext}}:frontend` and mounted the token with
+`RUN --mount=type=Secret`; and with a matrix dimension that left one
+combination without a context, an `ARG` or a quote in a mount's type, and a
+symlinked context. Each rule above closes one of them as a class.
 
 Requests are retried on rate limits, server errors and network errors, four
 tries at most within a six-minute budget, and any answer the check cannot
