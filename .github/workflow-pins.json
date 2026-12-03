@@ -45,11 +45,11 @@
   "jobs": [
     {
       "job": "ci.yml action-tags",
-      "digest": "30dd976c70d429546981190e76deb27872ec726ed3d7a599ad9ed8c79bdef3a7"
+      "digest": "ee1efc1488d2876fd207073bb59f2578d116598ff13ef2048b3f936201466803"
     },
     {
       "job": "ci.yml merge-dependabot",
-      "digest": "83ae36c360276987ff5a93d6ea8c7034c7e287d39d1d89ef699658da2c820c31"
+      "digest": "d060ab0b30b20de2bd2ee81b91a16ecb274ef56ef2fde774c049c7a3bcb61160"
     },
     {
       "job": "release.yml build-and-publish",

@@ -3,7 +3,8 @@ name: Audit
 # Once a day, and on demand, the strict checks for known vulnerabilities in
 # everything Slink ships: any advisory in the frontend's npm packages fails
 # (scripts/audit.mjs --strict, with its dated accept-list), so does any in
-# either Python lock, and so does a fixable critical or high one in either
+# a Python lock (the API's, the development tools', the pins check's), and so
+# does a fixable critical or high one in either
 # production image, judged as the release workflow judges it before it
 # publishes. Pull requests audit the npm packages and the production Python
 # lock; the images are audited here and at release, as their new advisories
@@ -52,15 +53,18 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: |
-            backend/requirements.lock
-            backend/requirements-dev.lock
-      # pip-audit is the development lock's, at an exact version.
+            backend/requirements.txt
+            backend/requirements-dev.txt
+      # pip-audit is the development lock's, at an exact version, installed
+      # from wheels only.
       - working-directory: backend
-        run: pip install --require-hashes -r requirements-dev.lock
+        run: 'pip install --require-hashes --only-binary :all: -r requirements-dev.txt'
       - working-directory: backend
-        run: pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.lock
+        run: pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.txt
       - working-directory: backend
-        run: pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements-dev.lock
+        run: pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements-dev.txt
+      - working-directory: scripts
+        run: pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.txt
 
   images:
     name: Production image (${{ matrix.name }})
