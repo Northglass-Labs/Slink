@@ -93,9 +93,17 @@ Bring the repository onto the automation baseline, on branch
   the frontend to 1 critical and 60 high. The first daily audit will be red
   on images until the bases are refreshed.
 
+- First CI run on GitHub (pull request #70): every job passed but the
+  action pins check. GitHub refused CI's own token (403) for
+  `aquasecurity/trivy-action`'s annotated tag, which it serves to anyone
+  without a token, and the check failed closed as designed. Fixed test
+  first: a request whose token GitHub refuses (a 401 or 403 that is no rate
+  limit) is asked once more without it. The online check then passed
+  locally without a token: every tag is its pinned commit, no advisories.
+
 ## Next
 
-- Push, open the pull request, and get CI green on GitHub.
+- Get CI green on GitHub for the fix.
 - After it merges: comment `@dependabot rebase` on the open Dependabot pull
   requests so they run the new CI; Dependabot may also replace the frontend
   group with the new smaller groups.

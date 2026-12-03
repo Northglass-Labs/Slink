@@ -81,6 +81,11 @@ token: no repository setting or secret is needed. It never checks out or runs
 the pull request's code. Its run summary says what it did and why. The next
 release tag ships what it merged.
 
+A merge made with a workflow's own token starts no workflow, so CI does not
+run again on `main` for it. Nothing is lost: the job merges only while `main`
+is the commit CI tested the pull request against, so the merged tree is the
+tree CI passed, and the daily audit runs on `main` the next morning.
+
 ### What waits for a person
 
 | Update | Why it waits | What to do |
@@ -162,7 +167,10 @@ honour). With `--online`, CI's Action pins job also asks GitHub:
 
 Requests are retried on rate limits, server errors and network errors, four
 tries at most within a six-minute budget, and any answer the check cannot
-read fails it. An advisory with no fixed version can be accepted in the pins'
+read fails it. A request whose token GitHub refuses (a 401 or 403 that is no
+rate limit) is asked once more without it, since every action here is public:
+CI's own token was refused for one organization's public tags in the first
+run. An advisory with no fixed version can be accepted in the pins'
 `acceptedAdvisories` for one action, with the maintainers' approval date, an
 expiry at most 30 days later and a reason; never a malware advisory.
 
