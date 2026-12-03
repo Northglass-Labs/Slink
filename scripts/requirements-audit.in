@@ -1,0 +1,1 @@
+pip-audit==2.10.1  # the auditor, in an environment of its own in CI and the daily audit (docs/DELIVERY.md, "Audits")

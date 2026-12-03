@@ -59,6 +59,24 @@ jobs:
           cache-dependency-path: |
             backend/requirements.txt
             backend/requirements-dev.txt
+            scripts/requirements-audit.txt
+      # pip-audit in an environment of its own, from its own lock, which the
+      # merge job never merges, and before the development lock is installed:
+      # nothing of that lock has run in this job yet, so a package that merged
+      # itself cannot load in the auditor's interpreter (a .pth file runs at
+      # every start) or plant what one loads (a sitecustomize.py in the Python
+      # the environment starts from) to hide an advisory.
+      - name: Install pip-audit in an environment of its own
+        run: |
+          python -m venv "$RUNNER_TEMP/pip-audit-env"
+          "$RUNNER_TEMP/pip-audit-env/bin/pip" install --require-hashes --only-binary :all: -r scripts/requirements-audit.txt
+      # What ships is the production lock, which the image installs: any
+      # advisory in it fails. The auditor reads the requirement file alone, and
+      # its cache is this run's own, so no advisory read on another day is
+      # reused.
+      - name: Audit production Python dependencies
+        working-directory: backend
+        run: '"$RUNNER_TEMP/pip-audit-env/bin/pip-audit" --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.txt'
       # Wheels only: nothing of a package runs when it is installed.
       - name: Install dependencies
         working-directory: backend
@@ -74,13 +92,6 @@ jobs:
         run: bandit -q -r app -ll
       - name: Verify dependency consistency
         run: pip check
-      # What ships is the production lock, which the image installs: any
-      # advisory in it fails. pip-audit is the development lock's, at an exact
-      # version, and its cache is this run's own, so no advisory read on
-      # another day is reused.
-      - name: Audit production Python dependencies
-        working-directory: backend
-        run: pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.txt
 
   frontend:
     name: Frontend (Node from .nvmrc)

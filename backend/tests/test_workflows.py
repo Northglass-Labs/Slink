@@ -328,8 +328,8 @@ def test_the_action_tags_job_asks_github_about_each_actions_tag_with_a_read_only
 def test_the_merge_job_is_for_dependabots_frontend_npm_and_backend_pip_updates_into_main_only(flows):
     # A pull_request run uses the pull request's own copy of this workflow, so an Actions update would run the
     # fetch-metadata it proposes, with the write token. The branches that may merge are allowed, rather than others
-    # excluded, so a kind of branch nobody thought of waits for review too: the pins check's own lock
-    # (dependabot/pip/scripts/) among them.
+    # excluded, so a kind of branch nobody thought of waits for review too: the scripts' own locks, the pins check's
+    # and the auditor's (dependabot/pip/scripts/), among them.
     assert folded(merge_job(flows)["if"]) == [
         "github.event_name == 'pull_request'",
         "github.event.pull_request.user.login == 'dependabot[bot]'",

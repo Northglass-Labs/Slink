@@ -31,7 +31,7 @@ rest of the repository.
 | `backend/` | FastAPI app (`app/`), Alembic migrations, tests, `requirements*.in` and the hash locks pip-compile makes of them (`requirements*.txt`) |
 | `frontend/` | React app (`src/`), its tests, and `scripts/` for the npm audit and install-script checks |
 | `deploy/` | Kustomize and Helm manifests |
-| `scripts/` | Backup and restore, and `workflow_pins.py` (the action pins check) with its own hash lock |
+| `scripts/` | Backup and restore, `workflow_pins.py` (the action pins check) with its own hash lock, and pip-audit's own hash lock |
 | `.github/` | CI, the daily audit, the release, Dependabot, and `workflow-pins.json` |
 
 ## Commands
@@ -43,7 +43,11 @@ pip install --require-hashes --only-binary :all: -r requirements-dev.txt
 pytest -q --cov=app --cov-fail-under=65
 ruff check app tests
 bandit -q -r app -ll
-pip-audit --strict --disable-pip --require-hashes -r requirements.txt
+
+# The auditor: its own lock, in an environment of its own (docs/DELIVERY.md, "Audits")
+python -m venv .venv/audit
+.venv/audit/bin/pip install --require-hashes --only-binary :all: -r scripts/requirements-audit.txt
+.venv/audit/bin/pip-audit --strict --disable-pip --require-hashes -r backend/requirements.txt
 
 # Frontend
 cd frontend

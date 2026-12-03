@@ -46,7 +46,7 @@ updates:
         patterns: ["pytest", "pytest-*"]
         update-types: ["minor", "patch"]
       checks:
-        patterns: ["ruff", "bandit", "pip-audit"]
+        patterns: ["ruff", "bandit"]
         update-types: ["minor", "patch"]
       backend-minor-patch:
         patterns: ["*"]
@@ -55,9 +55,11 @@ updates:
         patterns: ["*"]
         update-types: ["major"]
 
-  # The pins check's own lock (scripts/requirements.txt, PyYAML). Proposed
-  # like the rest, but the merge job never merges it: it runs in the job that
-  # checks every workflow, so a person reviews each update.
+  # The scripts' own locks: the pins check's (scripts/requirements.txt,
+  # PyYAML) and the auditor's (scripts/requirements-audit.txt, pip-audit).
+  # Proposed like the rest, but the merge job never merges them: one runs in
+  # the job that checks every workflow and the other decides what an advisory
+  # is, so a person reviews each update.
   - package-ecosystem: pip
     directory: /scripts
     schedule:

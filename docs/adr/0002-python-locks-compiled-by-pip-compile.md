@@ -70,10 +70,11 @@ from dependabot-core's pip-compile updater:
 - No Python package is held by name as a toolchain: none runs at install,
   and the image build installs wheels only. What ships still waits for the
   release review of the dependency diff since the last tag.
-- A package that merged itself runs in CI's and the audit's Python from then
-  on, beside pip-audit, as npm's test tools run in CI. A malicious release
-  that outlasts the three-day cooldown could hide itself from those runs; the
-  release review is the line it does not cross by itself.
+- A package that merged itself runs in CI's Python from then on (pytest,
+  Ruff, Bandit), as npm's test tools run in CI. A malicious release that
+  outlasts the three-day cooldown could tamper with those runs; the release
+  review is the line it does not cross by itself. pip-audit is out of its
+  reach (amendment below).
 - The locks are for Linux, where CI, Dependabot and the images run. They
   install on macOS on Apple silicon too; on Windows, contributors use WSL or
   the containers.
@@ -96,3 +97,16 @@ from dependabot-core's pip-compile updater:
   merge job requires before it merges.
 - **Leaving every Python update for a person.** It would leave the owner's
   direction unmet for the backend.
+
+## Amendments
+
+- **2026-12-03, the review's follow-up.** pip-audit ran in the interpreter
+  the development lock installs into, where a package that merged itself
+  could load (a `.pth` file runs at every start) and hide an advisory. It
+  now has a lock of its own, `scripts/requirements-audit.txt` (from
+  `scripts/requirements-audit.in`), which the merge job never merges, and
+  runs in an environment of its own that reads each lock as a requirement
+  file (`--disable-pip -r`). CI builds that environment and audits before
+  it installs the development lock, since a package that had run in the job
+  could plant what a later interpreter loads; the daily audit installs
+  nothing it audits.
