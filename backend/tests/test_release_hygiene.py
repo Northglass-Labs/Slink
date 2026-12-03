@@ -743,19 +743,28 @@ EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 FINDING = "finding-marker-0123"
 
 
-def history_scan_step():
-    """The CI step that scans the Git history: its env (a quoted YAML value without its quotes) and its script."""
+def ci_step(name):
+    """A CI step by its name: its env (a quoted YAML value without its quotes), its script, its `if` and its text."""
     workflow = read(".github/workflows/ci.yml")
-    start = workflow.index("      - name: Scan complete Git history")
-    end = workflow.index("\n      - ", start + 1)
+    start = workflow.index(f"      - name: {name}\n")
+    end = workflow.find("\n      - ", start + 1)
+    following = workflow.find("\n  # ", start + 1)
+    end = min(at for at in (end, following, len(workflow)) if at != -1)
     step = workflow[start:end] + "\n"
     env = {}
     block = re.search(r"^        env:\n((?:          .*\n)+)", step, flags=re.MULTILINE)
-    for name, value in re.findall(r"^          ([A-Z][A-Z0-9_]*): *(.*)$", block.group(1) if block else "", flags=re.MULTILINE):
+    for key, value in re.findall(r"^          ([A-Z][A-Z0-9_]*): *(.*)$", block.group(1) if block else "", flags=re.MULTILINE):
         quoted = len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'"
-        env[name] = value[1:-1] if quoted else value
+        env[key] = value[1:-1] if quoted else value
     run = re.search(r"^        run: \|\n((?:          .*\n|\n)+)", step, flags=re.MULTILINE)
     script = textwrap.dedent(run.group(1)) if run else re.search(r"^        run: (.*)$", step, flags=re.MULTILINE).group(1)
+    condition = re.search(r"^        if: (.*)$", step, flags=re.MULTILINE)
+    return env, script, condition.group(1) if condition else None, step
+
+
+def history_scan_step():
+    """The CI step that scans the Git history: its env and its script."""
+    env, script, _, _ = ci_step("Scan complete Git history")
     return env, script
 
 
@@ -868,6 +877,99 @@ def test_history_scan_stops_where_git_ignores_the_attribute_source(tmp_path):
     assert result.returncode != 0
     assert not ran
     assert "GIT_ATTR_SOURCE" in result.stdout + result.stderr
+
+
+RULES_STEP = "Take the scan rules from the base (pull requests)"
+BASE_RULES = {".gitleaks.toml": '[extend]\nuseDefault = true\n\n[allowlist]\ndescription = "reviewed on main"\n',
+              ".gitleaksignore": "reviewed1234:docs/example.md:generic-api-key:1\n"}
+# A pull request's own rules, as its merge checkout holds them: an ignore entry of its own, and a config that
+# allowlists every path.
+PR_RULES = {".gitleaks.toml": '[extend]\nuseDefault = true\n\n[allowlist]\npaths = [".*"]\n',
+            ".gitleaksignore": "reviewed1234:docs/example.md:generic-api-key:1\nown5678:backend/app/leak.py:generic-api-key:1\n"}
+
+
+def repository_with_bases(root):
+    """A repository with two base commits, one holding the reviewed rules and one with none. Made with git's
+    plumbing, so no commit hook runs. Returns (repo, base with rules, base without)."""
+    root.mkdir()
+    env = {**os.environ, "GIT_AUTHOR_NAME": "Slink tests", "GIT_AUTHOR_EMAIL": "tests@example.com",
+           "GIT_COMMITTER_NAME": "Slink tests", "GIT_COMMITTER_EMAIL": "tests@example.com"}
+
+    def git(*args, stdin=None):
+        return subprocess.run(["git", *args], cwd=root, input=stdin, env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def tree(files):
+        lines = [f"100644 blob {git('hash-object', '-w', '--stdin', stdin=text)}\t{name}" for name, text in files.items()]
+        return git("mktree", stdin="\n".join(lines) + "\n")
+
+    git("init", "-q")
+    with_rules = git("commit-tree", tree({**BASE_RULES, "README.md": "base\n"}), "-m", "base with rules")
+    without = git("commit-tree", tree({"README.md": "base\n"}), "-m", "base without rules")
+    return root, with_rules, without
+
+
+def take_rules(repo, base_sha, checkout):
+    """Runs the rules step's script in `repo`, its checkout holding `checkout`'s files (a path, or {"to": target}
+    for a link), as the runner does (bash -e, the step's env)."""
+    env_values, script, _, _ = ci_step(RULES_STEP)
+    for name in BASE_RULES:
+        path = repo / name
+        if path.is_symlink() or path.exists():
+            path.unlink()
+    for name, content in checkout.items():
+        if isinstance(content, dict):
+            (repo / name).symlink_to(content["to"])
+        else:
+            (repo / name).write_text(content)
+    env = {"PATH": os.environ.get("PATH", ""), **env_values, "BASE_SHA": base_sha}
+    return subprocess.run(["bash", "-e", "-c", script], cwd=repo, env=env, capture_output=True, text=True)
+
+
+def kept(repo):
+    """The rules files the checkout holds after the step, None for one that is not there."""
+    return {name: (repo / name).read_text() if (repo / name).exists() else None for name in BASE_RULES}
+
+
+def test_pull_request_scans_take_their_rules_from_the_base(tmp_path):
+    # A pull request's checkout is its own merge, and gitleaks reads .gitleaks.toml and .gitleaksignore from it:
+    # with its own, a pull request could allowlist the secret it brings. Both scans use the base's instead.
+    _, _, condition, step = ci_step(RULES_STEP)
+    assert condition == "github.event_name == 'pull_request'"
+    assert "BASE_SHA: ${{ github.event.pull_request.base.sha }}" in step
+    workflow = read(".github/workflows/ci.yml")
+    rules_at = workflow.index(f"- name: {RULES_STEP}")
+    assert rules_at < workflow.index("- name: Scan complete Git history")
+    assert rules_at < workflow.index("- name: Scan current tree and untracked build inputs")
+
+    repo, with_rules, without = repository_with_bases(tmp_path / "repo")
+    result = take_rules(repo, with_rules, PR_RULES)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert kept(repo) == BASE_RULES
+    # A base with no rules: none, so gitleaks' own defaults, never the pull request's.
+    result = take_rules(repo, without, PR_RULES)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert kept(repo) == {".gitleaks.toml": None, ".gitleaksignore": None}
+    # A link in a rules file's place is replaced, never written through.
+    outside = tmp_path / "outside"
+    outside.write_text("untouched\n")
+    result = take_rules(repo, with_rules, {".gitleaksignore": {"to": str(outside)}})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (repo / ".gitleaksignore").is_symlink()
+    assert kept(repo)[".gitleaksignore"] == BASE_RULES[".gitleaksignore"]
+    assert outside.read_text() == "untouched\n"
+    # A base that is not a full commit stops the step.
+    for base in ("", "abc", "not a commit"):
+        result = take_rules(repo, base, PR_RULES)
+        assert result.returncode != 0, base
+
+
+def test_both_scans_ignore_gitleaks_allow_comments():
+    # A gitleaks:allow comment would let any change allowlist its own line: the scans read past them.
+    _, history, _, _ = ci_step("Scan complete Git history")
+    _, tree, _, _ = ci_step("Scan current tree and untracked build inputs")
+    assert re.search(r"/tmp/gitleaks git --redact --verbose --ignore-gitleaks-allow \.$", history, flags=re.MULTILINE)
+    assert re.search(r"/tmp/gitleaks dir --redact --verbose --ignore-gitleaks-allow \.$", tree, flags=re.MULTILINE)
 
 
 def test_release_requires_reviewed_main_and_emits_provenance_and_sbom():
