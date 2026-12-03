@@ -236,8 +236,37 @@ jobs:
           tar -xzf "$archive" -C /tmp gitleaks
           chmod 0555 /tmp/gitleaks
           /tmp/gitleaks version
+      # gitleaks reads the history through git log -p, and git applies
+      # attributes to what it prints: a `*.py -diff` or `binary` line would
+      # make a file's diff "Binary files differ", unscanned. So the scan
+      # reads with none, from each place git looks:
+      # - the checkout, a pull request's own merge, at the root or nested:
+      #   GIT_ATTR_SOURCE, git's empty tree, replaces it;
+      # - the system file ($(prefix)/etc/gitattributes): GIT_ATTR_NOSYSTEM;
+      # - the global file (core.attributesFile, or ~/.config/git/attributes):
+      #   /dev/null in its place, through GIT_CONFIG_COUNT, which outranks
+      #   every config file;
+      # - .git/info/attributes, which nothing turns off: removed first.
+      # A git older than 2.41 ignores GIT_ATTR_SOURCE, so the step checks
+      # that this one applies no working-tree attribute, and stops if it does.
       - name: Scan complete Git history
-        run: /tmp/gitleaks git --redact --verbose .
+        env:
+          GIT_ATTR_SOURCE: 4b825dc642cb6eb9a060e54bf8d69288fbee4904
+          GIT_ATTR_NOSYSTEM: "1"
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: core.attributesFile
+          GIT_CONFIG_VALUE_0: /dev/null
+        run: |
+          rm -f "$(git rev-parse --git-path info/attributes)"
+          probe="$(mktemp -d "$PWD/.attr-probe.XXXXXX")"
+          printf '* -diff\n' > "$probe/.gitattributes"
+          applied="$(git check-attr diff -- "${probe##*/}/x")"
+          rm -rf "$probe"
+          if [[ "$applied" != *": diff: unspecified" ]]; then
+            echo "::error title=Secret scan not run::$(git version) applies working-tree .gitattributes despite GIT_ATTR_SOURCE ($applied): it needs git 2.41 or later."
+            exit 1
+          fi
+          /tmp/gitleaks git --redact --verbose .
       - name: Scan current tree and untracked build inputs
         run: /tmp/gitleaks dir --redact --verbose .
 
