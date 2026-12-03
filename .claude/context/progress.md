@@ -294,6 +294,11 @@ and in the frontend image's build, with no install script.
 - Tests first: red, the command tests could not load the module and 4
   workflow tests failed (3 passed); green, 341 workflow tests and the
   frontend's 60.
+- The last round: a tracked `npm-shrinkwrap.json`, in any letter case, is
+  refused (`npm ci` would install from it in place of the lockfile the check
+  reads), and a test pins the CI step exactly, the very next after the
+  install. Red, the shrinkwrap test failed; green, 341 workflow tests and
+  the frontend's 61.
 
 ## Next
 
