@@ -336,11 +336,18 @@ only frontend npm and backend pip branches.
 - Checked locally: the pinned 16 image starts with Compose's mount, creates
   the `slink` database and passes `pg_isready`. Tests first: red 3 failed,
   1 passed; green 366.
+- #85's correctness should-fixes, folded in: a test that the Python check
+  reads a CRLF lock and refuses `\r\r\n` (it fails with the strip removed or
+  made greedy); AGENTS.md's command blocks each start from the repository
+  root; Dependabot passes `--allow-unsafe` only to a lock that pins pip,
+  setuptools or distribute, which only the auditor's lock does, and what
+  that leaves to a person (ADR 0002); GHSA-mcj4-mphf-j9ff is a path
+  traversal. Green: 367.
 
 ## Next
 
-- #85 (the reviewers' residuals) is in review; this branch sits on it and
-  is pushed as a new branch once #85 merges. Then #86 (the command check),
-  rebased and re-pinned on a fresh branch if it conflicts.
+- #85 (the reviewers' residuals) merged as `1fc7fbe`. This pull request
+  is in review; then #86 (the command check), rebased onto main and
+  re-pinned on a fresh branch, since both change the merge job's pin.
 - Stale branches from merged or closed pull requests remain on GitHub; the
   maintainers decide whether to delete them.
