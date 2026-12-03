@@ -115,7 +115,7 @@ safety switches, and typing the target database name:
 export SLINK_COMPOSE_DATABASE=1
 export PGUSER=slink
 export PGDATABASE=slink
-export BACKUP_AGE_IDENTITY_FILE="$HOME/.config/slink/backup-age-key.txt"
+export BACKUP_AGE_IDENTITY_FILE=/path/to/backup-age-key.txt   # mode 0400 or 0600, outside the repository
 SLINK_RESTORE_OK=1 ./scripts/restore.sh --yes backups/slink-TIMESTAMP.sql.gz.age
 ```
 

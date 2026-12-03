@@ -40,8 +40,8 @@ Two findings shaped the decision:
   pushed by Dependabot, every other CI job passed, the update is a patch or
   minor whose maintainers did not change and whose description is complete,
   nothing is below 1.0 where npm's `^` treats a minor as breaking, it moves
-  nothing in the build toolchain (Vite, its plugins, Rolldown, esbuild,
-  Rollup, Tailwind) or what they run, moves no indirect package and no file
+  nothing in the build toolchain (TypeScript, Vite, its plugins, Rolldown,
+  esbuild, Rollup, Tailwind) or what they run, moves no indirect package and no file
   but the frontend's `package.json` and lockfile, and `main` is still the
   commit CI tested. It merges that exact commit with `gh pr merge --squash
   --match-head-commit`, needing no repository setting. A toolchain or
@@ -64,6 +64,39 @@ Two findings shaped the decision:
   in a comment, listed with a minimum version in
   `.github/workflow-pins.json`; CI's action-tags job checks each version's tag
   is that commit and that GitHub's advisory database has nothing for it.
+
+- **Jobs that can see a secret are pinned whole.** The release's three jobs
+  (the `release` environment, and the publishing job's token that can write
+  packages, attestations and the release) are pinned by digest in
+  `.github/workflow-pins.json`, checked offline, as the template pins its
+  deploy jobs; so is the tag-check job. `docker/build-push-action` is never
+  given an input that carries a secret, an SSH agent or a value into the
+  image build.
+
+## Review, 2026-12-02
+
+The review of the first version held it for two findings, both fixed test
+first:
+
+- **The hold missed TypeScript and Vitest.** Every image build runs
+  `tsc -b && vite build`, and `vite.config.ts` took `defineConfig` from
+  `vitest/config`, so Vitest's config module ran in every production build:
+  TypeScript 6.0.3 to 6.0.4 and Vitest 5.1.2 to 5.1.3 would both have merged.
+  Of the two fixes offered, this takes `defineConfig` from Vite and moves the
+  test settings to `vitest.config.ts`, then holds TypeScript: the build then
+  loads only held packages (a test holds `vite.config.ts`'s imports to the
+  held list), and Vitest, a test tool, stays mergeable.
+- **The publishing job could see a secret unpinned.** The reviewer passed its
+  token into the image build (`secrets:` on the build action and a
+  `RUN --mount=type=secret`), and every check passed. Hence the pins above,
+  and a test that no Dockerfile mounts a secret or an SSH agent.
+
+It also asked for the template's #25 (an advisory whose own `type` is
+malware is never accepted), whole-value matching of ids, versions and dates,
+a stricter public-docs scan over every tracked Markdown file, and hashes on
+every locked package; all are in. The owner's release safeguards (a required
+reviewer on the `release` environment, a `v*.*.*` tag rule, protected `v*`
+tags) are settings, listed in `docs/DELIVERY.md`.
 
 ## Consequences
 

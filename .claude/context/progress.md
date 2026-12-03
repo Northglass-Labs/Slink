@@ -108,6 +108,31 @@ Bring the repository onto the automation baseline, on branch
   manifests, secret scan, action pins); the merge job skipped, as it should
   for a pull request Dependabot did not open.
 
+## Review round 1 (2026-12-02)
+
+Correctness approved; the bypass review held #70. Fixed test first (red: 22
+failed, 156 passed):
+
+- TypeScript is held (it type-checks every image build); `vite.config.ts`
+  takes `defineConfig` from Vite and Vitest's settings moved to
+  `vitest.config.ts`, so the build loads only held packages (a test holds
+  its imports to the held list).
+- The three release jobs and the tag check are pinned whole by digest, and
+  `docker/build-push-action` is never given `secrets`, `secret-envs`,
+  `secret-files`, `build-args` or `ssh`; no Dockerfile mounts a secret. The
+  secret-scan job's id is `secret-scan`, not `secrets`, which read as naming
+  the secrets context from the merge job's `needs`.
+- Malware by an advisory's own `type` (template #25); ids, versions and
+  dates matched whole; the checker's source names refused characters by
+  escape only (a write had put three of them in raw).
+- Every tracked Markdown file is scanned for mail addresses (but the
+  project's, GitHub noreply and example ones), home and scratch paths,
+  private networks and private names; `docs/DEPLOYMENT.md`'s `$HOME` example
+  became a generic path. Every locked package must carry hashes.
+- `docs/DELIVERY.md` lists the owner's release safeguards: a required
+  reviewer and a `v*.*.*` rule on the `release` environment, protected `v*`
+  tags, and a dependency review since the last tag before each release.
+
 ## Next
 
 - Review, then merge pull request #70 (a maintainer's call).

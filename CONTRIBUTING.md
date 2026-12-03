@@ -132,7 +132,7 @@ Before requesting review:
 - **Never bypass repository hooks.** If an installed hook fails, fix the underlying issue.
 - **Keep PRs focused.** Two unrelated changes? Two PRs.
 - **Update docs that the change invalidates.** README, ROADMAP, or the relevant public guide should always match behavior.
-- **Workflows pin every action to a commit** with its full version in a comment (`owner/name@<sha> # vX.Y.Z`), listed in `.github/workflow-pins.json` with a minimum version. `python scripts/workflow_pins.py` checks them offline; CI also checks each tag and GitHub's advisories ([docs/DELIVERY.md](docs/DELIVERY.md), "Action pins").
+- **Workflows pin every action to a commit** with its full version in a comment (`owner/name@<sha> # vX.Y.Z`), listed in `.github/workflow-pins.json` with a minimum version. `python scripts/workflow_pins.py` checks them offline; CI also checks each tag and GitHub's advisories ([docs/DELIVERY.md](docs/DELIVERY.md), "Action pins"). The release's jobs are pinned whole: a change to one fails CI until a maintainer reviews it and re-pins it (`--print`).
 
 CI will re-run all of the above. A green CI run is required before merge.
 

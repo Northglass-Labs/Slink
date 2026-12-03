@@ -38,8 +38,34 @@ attestation, and creates the GitHub release. No package manager or project
 code runs on the runner beside its token: the frontend's `npm ci` and build
 run inside the image build (a test holds this).
 
-To release: check that `main`'s CI and the latest daily audit passed, then
-push the tag from an up-to-date `main`.
+Every job of the release can see a secret (each runs in the `release`
+environment, and the publishing one holds a token that can write packages,
+attestations and the release), so each is pinned whole by its digest
+("Action pins", below): any change to one fails CI until a maintainer reviews
+it and pins it again. `docker/build-push-action` is never given `secrets`,
+`secret-envs`, `secret-files`, `build-args` or `ssh`, and no Dockerfile
+mounts a secret or an SSH agent, so the token cannot reach the image build.
+
+To release:
+
+1. Check that `main`'s CI and the latest daily audit passed.
+2. Review what the dependencies changed since the last tag, since the merge
+   job merges some updates with no person reading them:
+   `git diff <last tag>..main -- frontend/package.json frontend/package-lock.json backend/requirements.txt backend/requirements.lock frontend/Dockerfile backend/Dockerfile`.
+3. Push the tag from an up-to-date `main`.
+
+### The owner's steps for the release, once
+
+These are repository settings, so they are the owner's. Until they are done,
+anyone who can push a `v*.*.*` tag can publish images:
+
+1. In Settings → Environments, give the `release` environment a required
+   reviewer (the owner) and a deployment rule allowing only tags that match
+   `v*.*.*`.
+2. In Settings → Rules, add a tag ruleset protecting `v*`: only the owner may
+   create, update or delete such a tag.
+3. Keep step 2 of "To release" above in the release routine: a tag publishes
+   whatever the merge job merged since the last one.
 
 ## Dependency updates
 
@@ -69,11 +95,14 @@ CI's `merge-dependabot` job merges a pull request only when all of these hold:
 4. No version involved is below 1.0 for a minor update, or below 0.1 at all:
    npm's `^` treats those as breaking. A version it cannot read counts as
    below 0.1.
-5. It moves nothing in the build toolchain (Vite, its React and Tailwind
-   plugins, Rolldown, esbuild, Rollup, Tailwind), nothing those run (their
-   dependencies and peers, read from the lockfiles before and after), no
-   indirect package, and no file but `frontend/package.json` and
-   `frontend/package-lock.json`. Such an update is labelled `daily-run`.
+5. It moves nothing in the build toolchain (TypeScript, which type-checks
+   every image build; Vite, its React and Tailwind plugins, Rolldown,
+   esbuild, Rollup, Tailwind), nothing those run (their dependencies and
+   peers, read from the lockfiles before and after), no indirect package,
+   and no file but `frontend/package.json` and `frontend/package-lock.json`.
+   Such an update is labelled `daily-run`. The image build loads nothing
+   else: `vite.config.ts` imports only held packages (a test holds it), and
+   Vitest's settings live in `vitest.config.ts`, which the build never reads.
 6. `main` is still the commit CI tested.
 
 It merges with `gh pr merge --squash --match-head-commit`, using its own
@@ -165,6 +194,23 @@ honour). With `--online`, CI's Action pins job also asks GitHub:
   nothing for the pinned version: an old version's tag really is its commit,
   so only this and the minimums stop a downgrade.
 
+**Jobs that can see a secret, pinned whole.** A job that declares an
+environment, or names `secrets` anywhere (in any letter case, after YAML has
+decoded its escapes), can see a secret: today the three release jobs. Each is
+pinned in the pins' `jobs` by its digest, the SHA-256 of the job as parsed
+(every key, and every step with all its keys) and of its workflow's `on`,
+`env`, `defaults`, `permissions` and `concurrency`, with each action's
+commit left out, so Dependabot's action bumps keep it. The tag-check job is
+pinned beside them. A comment, a quote or the order of keys changes nothing;
+any value does, and fails CI until a maintainer reviews the whole job and
+pins it again: `python scripts/workflow_pins.py --print` prints every pin as
+the workflows stand, and none while any rule is broken, so a re-pin cannot
+bless what the rules refuse. A pin for a job that no longer exists fails
+too. No workflow gives `docker/build-push-action` `secrets`, `secret-envs`,
+`secret-files`, `build-args` or `ssh`: the review of the first version of
+this pull request passed the publishing token into the image build that way,
+and every check passed.
+
 Requests are retried on rate limits, server errors and network errors, four
 tries at most within a six-minute budget, and any answer the check cannot
 read fails it. A request whose token GitHub refuses (a 401 or 403 that is no
@@ -172,7 +218,8 @@ rate limit) is asked once more without it, since every action here is public:
 CI's own token was refused for one organization's public tags in the first
 run. An advisory with no fixed version can be accepted in the pins'
 `acceptedAdvisories` for one action, with the maintainers' approval date, an
-expiry at most 30 days later and a reason; never a malware advisory.
+expiry at most 30 days later and a reason; never a malware advisory,
+whether GitHub was asked for malware or the advisory's own `type` says so.
 
 Dependabot's Actions updates move the commit and the comment together and
 pass the offline check; raising a minimum is a deliberate edit of the pins.
@@ -203,3 +250,6 @@ install script for any other package, for a person to decide.
 - **GitHub's Python alerts read `requirements.txt`**, which lists direct
   dependencies only. The pip-audit runs on the locks cover the rest.
 - **The release workflow has not run yet** (no version tag exists).
+- **The release's environment reviewer and tag rules are the owner's**
+  ("The owner's steps for the release, once", above); until then, anyone who
+  can push a `v*.*.*` tag can publish images.

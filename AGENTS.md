@@ -62,8 +62,8 @@ python scripts/workflow_pins.py
 - **This repository is public.** No secrets, and no local file paths, personal
   mail addresses, machine names or private network addresses in code, docs,
   commit messages or pull request text. The project's contact is
-  `hello@northglass.io`. A test checks this file, `CLAUDE.md`, the progress
-  record, `docs/DELIVERY.md` and the ADRs.
+  `hello@northglass.io`. A test checks every tracked Markdown file for local
+  paths, private network addresses and names, and mail addresses.
 - **Python dependencies:** edit `requirements*.txt` and regenerate both hash
   locks in the same commit (CONTRIBUTING.md, "Dependency locks"). CI fails
   when a lock does not satisfy its requirements.
@@ -71,9 +71,12 @@ python scripts/workflow_pins.py
   that declares an install script fails a test until a person decides.
 - **Workflows:** pin every action to a commit with its full version in a
   comment, list it in `.github/workflow-pins.json` with a minimum version, and
-  grant each job the least the token needs. The merge job's guards are held by
-  `backend/tests/test_workflows.py`; loosening one is a reviewed decision with
-  an ADR, never a test edit to make CI pass.
+  grant each job the least the token needs. A job that can see a secret (the
+  release's) is pinned whole by its digest: change one only with the
+  maintainers' review, then re-pin from
+  `python scripts/workflow_pins.py --print`. The merge job's guards are held
+  by `backend/tests/test_workflows.py`; loosening one is a reviewed decision
+  with an ADR, never a test edit to make CI pass.
 - **Accepting an advisory** (the npm accept-list, or an action advisory) is the
   maintainers' security decision, dated and with a reason.
 - **Releases** are a maintainer's version tag on reviewed `main`
