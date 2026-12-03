@@ -16,13 +16,13 @@ push to `main`. A newer push to a pull request stops its older run; a run on
 
 | Job | What it checks |
 |---|---|
-| Backend | Installs the development hash lock, then pytest with 65% coverage against PostgreSQL 16, Ruff, Bandit, `pip check`, and pip-audit on the production lock |
+| Backend | Installs the development hash lock (wheels only), then pytest with 65% coverage against PostgreSQL 16, Ruff, Bandit, `pip check`, and pip-audit on the production lock |
 | Frontend | `npm ci --ignore-scripts`, build, lint, tests, and the npm audit gate |
 | Production container builds | Builds the API image |
 | Deployment manifests | Renders Kustomize and Helm, and checks they fail closed; builds the frontend image |
 | Secret scan | Gitleaks (checksum-verified) over the whole history and the tree |
 | Action pins | Each action's tag is its pinned commit, and GitHub's advisory database has nothing for its version |
-| merge-dependabot | Runs only for Dependabot's frontend npm updates; see below |
+| merge-dependabot | Runs only for Dependabot's frontend npm and backend pip updates; see below |
 
 Every workflow reads the repository and no more by default, and every
 checkout drops its token. A job whose token can write, or that can see a
@@ -62,7 +62,7 @@ To release:
 1. Check that `main`'s CI and the latest daily audit passed.
 2. Review what the dependencies changed since the last tag, since the merge
    job merges some updates with no person reading them:
-   `git diff <last tag>..main -- frontend/package.json frontend/package-lock.json backend/requirements.txt backend/requirements.lock frontend/Dockerfile backend/Dockerfile`.
+   `git diff <last tag>..main -- frontend/package.json frontend/package-lock.json backend/requirements.in backend/requirements-dev.in backend/requirements.txt backend/requirements-dev.txt frontend/Dockerfile backend/Dockerfile`.
 3. Push the tag from an up-to-date `main`.
 
 ### The owner's steps for the release, once
@@ -83,7 +83,8 @@ anyone who can push a `v*.*.*` tag can publish images:
 ### What Dependabot proposes
 
 `.github/dependabot.yml` covers every ecosystem that ships: npm (`/frontend`),
-pip (`/backend`), the two Dockerfiles, Compose, and GitHub Actions. It
+pip (`/backend`, and `/scripts` for the pins check's own lock), the two
+Dockerfiles, Compose, and GitHub Actions. It
 proposes daily, grouped, and only versions published at least **three days**
 earlier, so a bad or malicious publish has time to be caught and withdrawn.
 **Security updates** are a repository setting and do not wait.
@@ -91,7 +92,10 @@ earlier, so a bad or malicious publish has time to be caught and withdrawn.
 npm's minor and patch updates come in small groups by purpose (the build
 toolchain, test tools, lint, types, React, data libraries, and a catch-all),
 at most five of today's dependencies each, so a pull request's description
-stays under GitHub's 65,536-character cut; majors come together.
+stays under GitHub's 65,536-character cut; majors come together. Python's
+come the same way (web, data, clients, auth, tests, checks, and a
+catch-all). For pip, Dependabot edits `requirements*.in` and compiles both
+locks again ("Python hash locks", below).
 
 ### What merges by itself
 
@@ -99,14 +103,16 @@ CI's `merge-dependabot` job merges a pull request only when all of these hold:
 
 1. Dependabot opened it and pushed the commit CI ran on (a person's push, or a
    reopen, leaves it for review), it is a frontend npm update
-   (`dependabot/npm_and_yarn/frontend/`), and its base is `main`.
+   (`dependabot/npm_and_yarn/frontend/`) or a backend pip update
+   (`dependabot/pip/backend/`), and its base is `main`.
 2. Every other CI job passed.
 3. It is a patch or minor update, its maintainers did not change, and its
    description was not cut short (the maintainer check reads it).
 4. No version involved is below 1.0 for a minor update, or below 0.1 at all:
-   npm's `^` treats those as breaking. A version it cannot read counts as
-   below 0.1.
-5. It moves nothing in the build toolchain (TypeScript, which type-checks
+   npm's `^` treats those as breaking, and semantic versioning lets anything
+   change below 1.0, which holds Python's to the same rule. A version it
+   cannot read counts as below 0.1.
+5. For npm: it moves nothing in the build toolchain (TypeScript, which type-checks
    every image build; Vite, its React and Tailwind plugins, Rolldown,
    esbuild, Rollup, Tailwind), nothing those run (their dependencies and
    peers, read from the lockfiles before and after), no indirect package,
@@ -114,6 +120,13 @@ CI's `merge-dependabot` job merges a pull request only when all of these hold:
    Such an update is labelled `daily-run`. The image build loads nothing
    else: `vite.config.ts` imports only held packages (a test holds it), and
    Vitest's settings live in `vitest.config.ts`, which the build never reads.
+   For Python: it moves no indirect package, which is anything that moved
+   outside the trees of the declared dependencies that moved (pip-compile's
+   `# via` notes in both locks, before and after, give each tree), and no
+   file but `backend/requirements.in`, `backend/requirements-dev.in`,
+   `backend/requirements.txt` and `backend/requirements-dev.txt`. Such an
+   update is labelled `daily-run` too. No Python name is held as a
+   toolchain: every install is wheels only, so no package runs at install.
 6. `main` is still the commit CI tested.
 
 It merges with `gh pr merge --squash --match-head-commit`, using its own
@@ -130,10 +143,10 @@ tree CI passed, and the daily audit runs on `main` the next morning.
 
 | Update | Why it waits | What to do |
 |---|---|---|
-| pip (`/backend`) | Dependabot edits `requirements*.txt` but cannot regenerate the hash locks CI and the images install, so CI fails | On the pull request's branch, regenerate both locks (CONTRIBUTING.md, "Dependency locks"), push, review the lock diff, merge |
+| pip (`/scripts`) | The pins check's own lock: it runs in the job that checks every workflow | Review the PyYAML change; merge |
 | Dockerfile or Compose images | CI builds the images but never runs them, and Compose is not tested at all | Review; run the Audit workflow on the branch (Actions, "Run workflow") to scan the images; merge |
 | GitHub Actions | The merge job runs the pull request's own copy of the workflow | Review the action's changes; the Action pins job checks the new tag and its advisories |
-| Labelled `daily-run` | It moves the build toolchain, what that runs, or an indirect package | The maintainers' daily maintenance run, or a person, reviews the lockfile diff and merges |
+| Labelled `daily-run` | It moves the build toolchain, what that runs, an indirect package (npm or Python), or a file beside its package files | The maintainers' daily maintenance run, or a person, reviews the lock diff and merges |
 | Majors, below 1.0, maintainers changed, description cut short | Each needs reading | Review and merge |
 
 When the merge job's summary says `main` moved since the checks ran, comment
@@ -152,8 +165,9 @@ on a conflict, and the rebase runs CI again.
   npm is asked with an empty cache of its own (a restored cache could report
   a re-rated advisory at its old severity), and a missing or unreadable
   report fails.
-- **Python**: pip-audit, pinned in `backend/requirements-dev.txt`, audits the
-  production lock with hashes; any advisory fails.
+- **Python**: pip-audit, pinned in `backend/requirements-dev.in`, audits the
+  production lock (`backend/requirements.txt`) with hashes; any advisory
+  fails.
 
 ### Every day
 
@@ -161,7 +175,8 @@ on a conflict, and the rebase runs CI again.
 
 - the npm audit with `--strict`: any advisory fails, unless
   `frontend/audit-accepted.json` accepts it (below);
-- pip-audit on both Python locks;
+- pip-audit on every compiled Python lock: the API's, the development
+  tools', and the pins check's;
 - both production images, built as a release builds them and scanned by
   Trivy with the release's settings (fixable critical and high fail).
 
@@ -175,8 +190,9 @@ security updates until a person merged the base refresh.
 - **npm**: update the package (`npm update <name>` for one inside another's
   range), or override it in `package.json` with the reason written down when
   no compatible release has the fix.
-- **Python**: raise the version in `requirements*.txt` and regenerate both
-  locks.
+- **Python**: raise the version in `requirements*.in` and compile both locks
+  (CONTRIBUTING.md, "Dependency locks"); for a package no `.in` file names,
+  compile both with `--upgrade-package <name>==<version>`.
 - **Images**: take Dependabot's base refresh, or refresh the digest by hand
   when the fix has shipped and the cooldown has not passed.
 
@@ -279,13 +295,23 @@ pass the offline check; raising a minimum is a deliberate edit of the pins.
 
 ## Python hash locks
 
-CI and both images install `backend/requirements.lock` and
-`backend/requirements-dev.lock` with `--require-hashes`; they never install
-`requirements*.txt`. The locks are generated by `uv pip compile --universal
---python-version 3.12 --generate-hashes`, the command written at the top of
-each. A test fails when a lock does not satisfy its requirements file, or
-when the development lock pins a package the image ships at a different
-version, since CI would then test one version and the image ship another.
+The backend declares its dependencies in `backend/requirements.in` (what the
+API image ships) and `backend/requirements-dev.in` (that, and the development
+tools), and installs the hash locks `pip-compile` makes of them,
+`backend/requirements.txt` and `backend/requirements-dev.txt`, with
+`--require-hashes --only-binary :all:` (ADR 0002). Each lock's header names
+the command, pip-compile with `--allow-unsafe --generate-hashes
+--strip-extras` for Python 3.12; Dependabot keeps that header, reads the
+Python version from it, and compiles both locks again on its pull requests
+with the same options. Tests fail when a lock does not satisfy its sources,
+leaves a package without hashes, names an index, or when the development lock
+pins a package the image ships at a different version, since CI would then
+test one version and the image ship another.
+
+The action pins check installs a lock of its own, `scripts/requirements.txt`
+(PyYAML, from `scripts/requirements.in`), compiled the same way. The merge
+job never merges it: the job that checks every workflow runs nothing that
+merged itself.
 
 ## Install scripts
 
@@ -295,13 +321,21 @@ watcher, declares one, and nothing needs it to run. `frontend/package.json`'s
 `installScripts` lists it, and a test fails when the lockfile records an
 install script for any other package, for a person to decide.
 
+Python's counterpart is wheels only: CI, the daily audit and the API image
+install with `--only-binary :all:`, and pip unpacks a wheel without running
+anything of the package. A release that ships only a source distribution
+fails CI, for a person to decide.
+
 ## Known gaps
 
-- **Python updates do not merge themselves.** Moving to a layout Dependabot
-  can compile would fix that, at the cost of changing how locks are made;
-  ADR 0001 leaves it as a separate decision.
-- **GitHub's Python alerts read `requirements.txt`**, which lists direct
-  dependencies only. The pip-audit runs on the locks cover the rest.
+- **A Python update that merged itself runs in CI's and the audit's Python**
+  from then on, beside pip-audit, as npm's test tools run in CI. A malicious
+  release that outlasts the three-day cooldown could hide itself there; the
+  release review of the dependency diff is the line it does not cross by
+  itself.
+- **The Python locks are for Linux**, where CI, Dependabot and the images
+  run. They install on macOS on Apple silicon too; on Windows, use WSL or the
+  containers.
 - **The release workflow has not run yet** (no version tag exists).
 - **The release's environment reviewer and tag rules are the owner's**
   ("The owner's steps for the release, once", above); until then, anyone who

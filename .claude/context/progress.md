@@ -195,6 +195,30 @@ first (red: 24 failed, 262 passed; green: 286):
   and reads both comments); red 5 failed, 116 passed; green 315. Tests where
   the character ban alone refuses a cache mount (shown to fail without it).
 
+## Python locks by pip-compile (2026-12-03, branch `chore/pip-compile`)
+
+The second follow-up to #70 (ADR 0002): Python updates merge themselves.
+`backend/requirements*.in` (the old `requirements*.txt`) compile with
+pip-tools 7.6.1, Dependabot's, on Linux with Python 3.12, into hash locks
+`requirements*.txt` (`--allow-unsafe --generate-hashes --strip-extras`),
+seeded from the uv locks: no version moved; colorama and tzdata, Windows
+only, are not in a Linux compile. Read from dependabot-core: it recompiles
+each `.in` whose lock holds the dependency, in `-r` order, keeps the header,
+and takes Python 3.12 from it.
+
+- Every install is wheels only (`--only-binary :all:`); every locked package
+  has a cp312 wheel for Linux amd64 and arm64, and macOS arm64 (checked).
+- The merge job admits `dependabot/pip/backend/`; a Python check (gh and jq,
+  as data) holds what moved outside the trees of the declared dependencies
+  that moved (pip-compile's `# via` notes), and any file but the four
+  requirement files. Below-1.0, the label, the merge and the summary cover
+  both ecosystems; each hold step runs only for its own.
+- The pins check installs `scripts/requirements.txt` (PyYAML) alone, which
+  Dependabot proposes from `/scripts` and the merge job never merges.
+- The audit audits every compiled lock; Dependabot's pip groups hold at most
+  five each. `action-tags` and `merge-dependabot` re-pinned.
+- Tests first: red 24 failed, 5 errors, 151 passed.
+
 ## Next
 
 - Review, then merge pull request #70 (a maintainer's call).
@@ -202,6 +226,7 @@ first (red: 24 failed, 262 passed; green: 286):
   requests so they run the new CI; Dependabot may also replace the frontend
   group with the new smaller groups.
 - Refresh the base images (review Dependabot's base updates).
-- Decide whether to move Python to a layout Dependabot can compile.
+- Review, then merge the pip-compile pull request (a maintainer's call). Dependabot
+  then rebases or replaces its open pip pull request (#75) in the new layout.
 - Stale branches from merged or closed pull requests remain on GitHub; the
   maintainers decide whether to delete them.

@@ -39,7 +39,7 @@ Bare-metal alternative (Postgres on localhost:5433):
 ```bash
 cd backend
 python -m venv .venv && source .venv/bin/activate
-pip install --require-hashes -r requirements-dev.lock
+pip install --require-hashes --only-binary :all: -r requirements-dev.txt
 install -m 600 /dev/null .env.test
 ${EDITOR:-vi} .env.test  # add TEST_DATABASE_URL for a dedicated test database
 set -a; . ./.env.test; set +a
@@ -68,32 +68,39 @@ decide.
 
 ### Dependency locks
 
-Edit `backend/requirements.txt` or `backend/requirements-dev.txt`, then regenerate
-the universal hash locks with the same commands recorded at the top of each lock:
+The backend declares its dependencies in `backend/requirements.in` (what the API
+ships) and `backend/requirements-dev.in` (that, and the development tools).
+[pip-tools](https://pip-tools.readthedocs.io/) compiles them, with their hashes,
+into the locks CI and the images install, `backend/requirements.txt` and
+`backend/requirements-dev.txt`. Edit an `.in` file, then compile both locks with
+the command at the top of each, on Linux with Python 3.12 and pip-tools 7.6.1, as
+Dependabot does (a `python:3.12-slim` container will do):
 
 ```bash
 cd backend
-uv pip compile --universal --python-version 3.12 --generate-hashes \
-  requirements.txt -o requirements.lock
-uv pip compile --universal --python-version 3.12 --generate-hashes \
-  requirements-dev.txt -o requirements-dev.lock
+pip install pip-tools==7.6.1
+pip-compile --allow-unsafe --generate-hashes --strip-extras --output-file=requirements.txt requirements.in
+pip-compile --allow-unsafe --generate-hashes --strip-extras --output-file=requirements-dev.txt requirements-dev.in
 ```
 
-Commit the input and both regenerated lock files together. Python installs use
-`--require-hashes`; npm installs use the checked-in package lock through `npm ci`.
+pip-compile keeps every pin it can, so only what you changed moves; to move a
+package no `.in` file names, add `--upgrade-package <name>==<version>` to both.
+Commit the `.in` change and both locks together. Python installs use
+`--require-hashes --only-binary :all:`; npm installs use the checked-in package
+lock through `npm ci`.
 
-CI and the images install the locks, never `requirements*.txt`, so a test
-(`backend/tests/test_release_hygiene.py`) fails when a lock no longer satisfies
-its requirements, or when the development lock pins a shipped package at a
-different version. Dependabot's pip pull requests edit `requirements*.txt` only,
-so they fail that test until someone runs the two commands above on the pull
-request's branch and pushes the locks ([docs/DELIVERY.md](docs/DELIVERY.md),
-"What waits for a person"). `pip-audit` is pinned in `requirements-dev.txt`;
-audit the production lock with:
+A test (`backend/tests/test_release_hygiene.py`) fails when a lock no longer
+satisfies its sources, or when the development lock pins a shipped package at a
+different version. Dependabot's pip pull requests edit an `.in` file and compile
+both locks the same way, so CI tests what would ship, and the merge job merges a
+passing patch or minor one ([docs/DELIVERY.md](docs/DELIVERY.md), "What merges by
+itself"). The action pins check has a lock of its own, `scripts/requirements.txt`
+(PyYAML), compiled the same way from `scripts/requirements.in`. `pip-audit` is
+pinned in `requirements-dev.in`; audit the production lock with:
 
 ```bash
 cd backend
-pip-audit --strict --disable-pip --require-hashes -r requirements.lock
+pip-audit --strict --disable-pip --require-hashes -r requirements.txt
 ```
 
 ### Database migrations
