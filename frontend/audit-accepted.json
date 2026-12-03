@@ -1,0 +1,4 @@
+{
+  "//": "Advisories the strict daily audit (npm run audit -- --strict) reports without failing, each until its date. Only moderate, low and info advisories in development tools can be accepted. An entry: { \"advisory\": \"GHSA-xxxx-xxxx-xxxx\", \"package\": \"<the package the advisory is about>\", \"reason\": \"<why it can wait>\", \"expires\": \"YYYY-MM-DD\" }, at most 90 days away. Accepting one is the maintainers' security decision. See docs/DELIVERY.md, \"Audits\".",
+  "accepted": []
+}

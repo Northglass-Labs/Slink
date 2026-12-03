@@ -1,5 +1,12 @@
 name: CI
 
+# Every pull request into main, and every push to main, runs the checks a
+# contributor runs (CONTRIBUTING.md): the backend's tests, lint, source scan
+# and audit; the frontend's build, lint, tests and audit; the production
+# images and deployment manifests; a secret scan; and each action's pin. A
+# passing patch or minor frontend npm update from Dependabot is then merged by
+# the merge-dependabot job (docs/DELIVERY.md, "Dependency updates").
+
 on:
   push:
     branches: [main]
@@ -9,10 +16,19 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request makes its older run moot, so that one is
+# stopped, and its merge job never acts on the older commit. On main each
+# commit's run is the record that it passed, so a run already going is never
+# stopped (GitHub may still drop one only waiting behind it).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   backend:
     name: Backend (Python 3.12 + Postgres 16)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16-alpine@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777
@@ -31,7 +47,9 @@ jobs:
       DATABASE_URL: postgresql+asyncpg://slink:test-only-password@localhost:5432/slink_test
       TEST_DATABASE_URL: postgresql+asyncpg://slink:test-only-password@localhost:5432/slink_test
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -54,27 +72,34 @@ jobs:
         run: bandit -q -r app -ll
       - name: Verify dependency consistency
         run: pip check
+      # What ships is the production lock, which the image installs: any
+      # advisory in it fails. pip-audit is the development lock's, at an exact
+      # version, and its cache is this run's own, so no advisory read on
+      # another day is reused.
       - name: Audit production Python dependencies
-        uses: pypa/gh-action-pip-audit@1220774d901786e6f652ae159f7b6bc8fea6d266 # v1.1.0
-        with:
-          inputs: backend/requirements.lock
-          require-hashes: true
-          disable-pip: true
+        working-directory: backend
+        run: pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.lock
 
   frontend:
     name: Frontend (Node from .nvmrc)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Node (frontend/.nvmrc)
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: frontend/.nvmrc
           cache: npm
           cache-dependency-path: frontend/package-lock.json
+      # Install scripts off: only fsevents, a macOS file watcher, declares one,
+      # and the build needs none (package.json "installScripts", held to the
+      # lockfile by scripts/test/install-scripts.test.mjs).
       - name: Install dependencies
         working-directory: frontend
-        run: npm ci
+        run: npm ci --ignore-scripts
       - name: Build
         working-directory: frontend
         run: npm run build
@@ -84,15 +109,21 @@ jobs:
       - name: Test
         working-directory: frontend
         run: npm test
+      # Any advisory in a production dependency fails, and so does a high or
+      # critical one in a development tool (scripts/audit.mjs). It asks the
+      # registry with an empty cache of its own, and fails if it gets no report.
       - name: Audit dependencies
         working-directory: frontend
-        run: npm audit --audit-level=high
+        run: npm run audit
 
   containers:
     name: Production container builds
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build API
@@ -105,8 +136,11 @@ jobs:
   deployment-render:
     name: Deployment manifests fail closed and render cleanly
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Render Kustomize bundle with test-only placeholders
         shell: bash
         run: |
@@ -181,10 +215,12 @@ jobs:
   secrets:
     name: Secret scan (Git history and current tree)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Install verified Gitleaks
         shell: bash
         run: |
@@ -202,3 +238,318 @@ jobs:
         run: /tmp/gitleaks git --redact --verbose .
       - name: Scan current tree and untracked build inputs
         run: /tmp/gitleaks dir --redact --verbose .
+
+  # Every action is pinned to a commit with its version in a comment, and the
+  # pins (.github/workflow-pins.json) leave the commit out, so a Dependabot
+  # update of an action passes them. This job asks GitHub that each version's
+  # tag is that commit (an annotated tag peeled): a fork's commit shares the
+  # action's object store and would run under its name. Then it asks GitHub's
+  # advisory database about each pinned version and fails on any advisory: an
+  # old version's tag is its commit too, and the pins' minimum versions hold
+  # only the floor. It holds only its own read-only token, restores no cache,
+  # and fails on any answer it cannot read (scripts/workflow_pins.py).
+  action-tags:
+    name: Action pins (tags and advisories)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      # The checker reads the workflows with PyYAML, from the production lock,
+      # hash-checked.
+      - run: pip install --require-hashes -r backend/requirements.lock
+      - run: python scripts/workflow_pins.py --online
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # Merges a passing patch or minor frontend npm update from Dependabot. Only
+  # for a pull request Dependabot opened and pushed this commit to; a person's
+  # push to it, or a reopen, leaves it for review, and a push to main never runs
+  # it. It never checks out the pull request or runs its code. It runs one
+  # action, and a pull_request run uses the pull request's own copy of this
+  # file, so that action runs at the commit the pull request pins: for an npm
+  # update, main's pin. An Actions update could change the pin, so the job
+  # allows Dependabot's frontend npm branches and nothing else. Python updates
+  # cannot regenerate the hash locks, and image updates are built but never run
+  # here, so they wait for review too (docs/DELIVERY.md). Nothing is released by
+  # a merge: a person tags a release.
+  merge-dependabot:
+    needs: [backend, frontend, containers, deployment-render, secrets, action-tags]
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.actor == 'dependabot[bot]' &&
+      startsWith(github.head_ref, 'dependabot/npm_and_yarn/frontend/') &&
+      github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # merge
+      pull-requests: write # merge, and label an update for the daily run
+    steps:
+      # For a group, the largest change in the group.
+      - name: Read the update type
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      # Below 1.0, npm's ^ range treats a minor update as breaking (^0.45.4
+      # allows 0.45.x only), though Dependabot calls 0.45 to 0.46 a minor
+      # update, and below 0.1 it allows one version (^0.0.3 is 0.0.3 only), so
+      # a patch breaks too. `held` names each update with a version, before or
+      # after, below 0.1, and each that is not a patch with a version below 1.0
+      # (one that does not start with a whole number from 1). A version that
+      # cannot be read counts as below 0.1, so even its patch is held: missing,
+      # empty, not a string, or anything but a version (X.Y.Z, then only
+      # letters, digits, ".", "+" and "-"). A list that cannot be read fails the
+      # step, and the merge with it. Names and versions are written with npm's
+      # characters only, any other as "?", so the list is one line of
+      # GITHUB_OUTPUT whatever they hold: a newline could add an empty `held=`
+      # line after it, and an empty list merges.
+      - name: Find updates that npm's ^ treats as breaking below 1.0
+        id: below-one
+        env:
+          DEPENDENCIES: ${{ steps.metadata.outputs.updated-dependencies-json }}
+        run: |
+          held=$(jq -nr --argjson deps "$DEPENDENCIES" '
+            def readable: if type == "string" then (test("[^0-9A-Za-z.+-]") | not) and test("^v?[0-9]+\\.[0-9]+\\.[0-9]+") else false end;
+            def below_point_one: (readable | not) or test("^v?0\\.0\\.");
+            def below_one: (readable | not) or (test("^v?[1-9][0-9]*\\.") | not);
+            def shown: if . == null or . == "" then "?" else tostring | gsub("[^A-Za-z0-9@/._+-]"; "?") end;
+            if ($deps | type) != "array" or ($deps | length) == 0 then error("no updated dependencies") else . end
+            | [$deps[]
+               | select((.prevVersion | below_point_one) or (.newVersion | below_point_one)
+                   or (.updateType != "version-update:semver-patch"
+                       and ((.prevVersion | below_one) or (.newVersion | below_one))))
+               | "\(.dependencyName | shown) \(.prevVersion | shown) to \(.newVersion | shown)"]
+            | join(", ")')
+          echo "held=$held" >> "$GITHUB_OUTPUT"
+
+      # The build toolchain's updates, and indirect ones, go to the daily
+      # maintenance run, never this job: Vite, its plugins, Rolldown, esbuild,
+      # Rollup and Tailwind build the bundle every release ships. Names alone
+      # miss what an update moves underneath (a vite update can move rolldown,
+      # and the toolchain runs packages no toolchain name matches, such as
+      # picomatch), and a security update skips the cooldown and names only the
+      # indirect package it bumps. So this reads frontend/package-lock.json as
+      # main had it (the first parent of the commit the checks ran on) and as
+      # that commit has it, which is what a merge puts on main: as data, from
+      # GitHub's API, with nothing checked out or run. A copy at a path whose
+      # version, integrity or download source (resolved) differs, or that is
+      # added or removed, has moved. Held, and named in `toolchain` (written as
+      # below-one writes names):
+      # - a toolchain package that moved, at any depth;
+      # - anything that moved inside what a toolchain package runs: the closure
+      #   of vite, @vitejs/plugin-react, @tailwindcss/vite, tailwindcss,
+      #   esbuild, rollup and rolldown, through dependencies, optional
+      #   dependencies and peers, each resolved as Node resolves it from the
+      #   package's own folder up, in either lockfile. A peer is followed even
+      #   when the lockfile marks it optional (Vite loads jiti, lightningcss
+      #   and terser whenever they are installed); only an optional-peer edge
+      #   reviewed as never loaded by the build is passed over (`unloaded`,
+      #   each with why: none yet);
+      # - an indirect update: anything that moved outside the trees of the
+      #   frontend's own dependencies that moved (package.json's), whatever
+      #   its name.
+      # A type package (@types/*) is never held: no code of it runs. Only the
+      # frontend lockfile is read, so the merge may change no file but
+      # frontend/package.json and frontend/package-lock.json (GitHub's
+      # comparison of the two commits, a rename by both its names): anything
+      # else is held too. The lockfiles go through files, as one holds more
+      # than a command-line argument may. A commit or lockfile that cannot be
+      # read fails the step, and the merge with it.
+      - name: Find toolchain and indirect updates, which the daily run takes
+        id: toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          main="$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" | jq -r '.parents[0].sha // empty')"
+          if ! [[ "$main" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The commit the checks ran on could not be read."
+            exit 1
+          fi
+          lockfiles="$(mktemp -d)"
+          gh api "repos/$GH_REPO/compare/$main...$GITHUB_SHA" > "$lockfiles/compare.json"
+          for sha in "$main" "$GITHUB_SHA"; do
+            gh api -H "Accept: application/vnd.github.raw+json" "repos/$GH_REPO/contents/frontend/package-lock.json?ref=$sha" > "$lockfiles/$sha.json"
+          done
+          toolchain=$(jq -nr --slurpfile compare "$lockfiles/compare.json" --slurpfile main "$lockfiles/$main.json" --slurpfile merged "$lockfiles/$GITHUB_SHA.json" '
+            def shown: if . == null or . == "" then "?" else tostring | gsub("[^A-Za-z0-9@/._+-]"; "?") end;
+            def packages:
+              if type != "object" or (.packages | type) != "object" or (.packages | length) == 0
+              then error("package-lock.json has no packages") else .packages end;
+            def named: (capture("(^|/)node_modules/(?<name>(@[^/]+/)?[^/]+)$") | .name) // .;
+            def ancestors:
+              if . == "" then ""
+              else ., (sub("/?node_modules/(@[^/]+/)?[^/]+$"; "") as $up | if $up == . then "" else $up | ancestors end) end;
+            def resolve($pkgs; $name):
+              first(ancestors | (if . == "" then "node_modules/\($name)" else "\(.)/node_modules/\($name)" end) | select($pkgs[.] != null));
+            # Optional-peer edges reviewed as never loaded by the build, by dependent and peer, each with why. None yet.
+            def unloaded: {};
+            def requires($pkgs):
+              . as $path | ($path | named) as $package | ($pkgs[$path] // {}) as $entry
+              | if $entry.link == true and ($entry.resolved | type) == "string" then $entry.resolved
+                else ((($entry.dependencies // {}) + ($entry.optionalDependencies // {})) | keys[]),
+                     (($entry.peerDependencies // {}) | keys[]
+                      | select((($entry.peerDependenciesMeta // {})[.].optional // false) != true or unloaded[$package][.] == null))
+                  | . as $name | $path | resolve($pkgs; $name) end;
+            def closure($pkgs):
+              { seen: (reduce .[] as $path ({}; .[$path] = true)), todo: . }
+              | until((.todo | length) == 0;
+                  .todo[0] as $path | .todo |= .[1:]
+                  | reduce ($path | requires($pkgs)) as $next (.; if .seen[$next] then . else .seen[$next] = true | .todo += [$next] end))
+              | .seen;
+            def roots: [keys[] | select(test("(^|/)node_modules/(vite|@vitejs/plugin-react|@tailwindcss/vite|tailwindcss|esbuild|rollup|rolldown)$"))];
+            def direct: (.[""] // {}) | [(.dependencies // {}), (.devDependencies // {}), (.optionalDependencies // {}), (.peerDependencies // {}) | keys[]];
+            def changed:
+              if type != "object" or (.files | type) != "array" or (.files | length) == 0
+              then error("the files the merge changes could not be read") else [.files[] | .filename, (.previous_filename // empty)] end;
+            [$compare[0] | changed | .[] | select(. != "frontend/package.json" and . != "frontend/package-lock.json") | "\(shown) (outside the frontend package files)"] as $outside
+            | ($main[0] | packages) as $before
+            | ($merged[0] | packages) as $after
+            | [($before + $after) | keys[] | select(. != "")
+               | select(($before[.] // {} | {version, integrity, resolved}) != ($after[.] // {} | {version, integrity, resolved}))] as $moved
+            | (($before | roots | closure($before)) + ($after | roots | closure($after))) as $runs
+            | [($before | direct), ($after | direct) | .[] | "node_modules/\(.)" | select(IN($moved[]))] as $updated
+            | (($updated | closure($before)) + ($updated | closure($after))) as $explained
+            | $outside + [$moved[]
+               | named as $package
+               | ($package | shown) as $name
+               | if test("(^|/)node_modules/(vite|@vitejs/[^/]+|tailwindcss|@tailwindcss/[^/]+|esbuild|@esbuild/[^/]+|rolldown|@rolldown/[^/]+|rollup|@rollup/[^/]+)$") then $name
+                 elif $package | startswith("@types/") then empty
+                 elif $runs[.] then "\($name) (run by the toolchain)"
+                 elif $explained[.] | not then "\($name) (indirect)"
+                 else empty end]
+            | unique | join(", ")')
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+
+      # The daily run finds what it takes by this label. Creating a label, and
+      # adding one to a pull request, each take pull-requests: write, which this
+      # job has; `--force` leaves a label already there as it is but for its
+      # colour and description.
+      - name: Label it for the daily run
+        id: daily-run
+        if: steps.toolchain.outputs.toolchain != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          gh label create daily-run --force --color 5319E7 --description "Left for the daily run: a build toolchain or indirect update, not merged by the bot"
+          gh pr edit "$PR_URL" --add-label daily-run
+
+      # The checks ran on GitHub's merge of this pull request into main as main
+      # was then: github.sha, whose first parent is that commit of main.
+      # `--match-head-commit` below pins the pull request's head, not main, so a
+      # squash onto a main that has moved since would put the two together
+      # untested. Then nothing is merged, and the pull request waits for a
+      # rebase onto main, whose checks run again: Dependabot rebases by itself
+      # only on a conflict, so the summary says to comment `@dependabot rebase`
+      # on it. Either commit unreadable fails the step, and so nothing is merged.
+      - name: Check that main has not moved
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          merged="$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA")"
+          head="$(gh api "repos/$GH_REPO/commits/main")"
+          tested="$(jq -r '.parents[0].sha // empty' <<< "$merged")"
+          main="$(jq -r '.sha // empty' <<< "$head")"
+          for sha in "$tested" "$main"; do
+            if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::The commit the checks ran on, or main's head, could not be read."
+              exit 1
+            fi
+          done
+          echo "tested=$tested" >> "$GITHUB_OUTPUT"
+          echo "main=$main" >> "$GITHUB_OUTPUT"
+          if [ "$tested" = "$main" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Majors and releases whose maintainers changed wait for review. So does
+      # an update whose description was truncated: fetch-metadata finds
+      # maintainer changes by reading it, and the sections cut off are not
+      # read. So does an update the steps above held, and one tested on a main
+      # that has moved since. `--match-head-commit` merges only the commit the
+      # checks ran on.
+      - name: Merge the tested commit
+        id: merge
+        if: >-
+          (steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+          steps.metadata.outputs.update-type == 'version-update:semver-minor') &&
+          steps.metadata.outputs.maintainer-changes != 'true' &&
+          !contains(github.event.pull_request.body, '_Description has been truncated_') &&
+          steps.below-one.outcome == 'success' &&
+          steps.below-one.outputs.held == '' &&
+          steps.toolchain.outcome == 'success' &&
+          steps.toolchain.outputs.toolchain == '' &&
+          steps.base.outputs.current == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR_URL" --squash --match-head-commit "$HEAD_SHA"
+
+      # Nobody is emailed about this run (Dependabot started it), so the
+      # summary says what happened.
+      - name: Say what happened
+        if: always()
+        env:
+          METADATA: ${{ steps.metadata.outcome }}
+          MERGE: ${{ steps.merge.outcome }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          MAINTAINER_CHANGES: ${{ steps.metadata.outputs.maintainer-changes }}
+          TRUNCATED: ${{ contains(github.event.pull_request.body, '_Description has been truncated_') }}
+          BELOW_ONE: ${{ steps.below-one.outcome }}
+          HELD: ${{ steps.below-one.outputs.held }}
+          TOOLCHAIN_STEP: ${{ steps.toolchain.outcome }}
+          TOOLCHAIN: ${{ steps.toolchain.outputs.toolchain }}
+          LABELLED: ${{ steps.daily-run.outcome }}
+          BASE_CURRENT: ${{ steps.base.outputs.current }}
+          TESTED_BASE: ${{ steps.base.outputs.tested }}
+          MAIN_HEAD: ${{ steps.base.outputs.main }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Whether the merge step's own conditions on the update held.
+          eligible=false
+          case "$UPDATE_TYPE" in
+            version-update:semver-patch | version-update:semver-minor) eligible=true ;;
+          esac
+          if [ "$MAINTAINER_CHANGES" = "true" ] || [ "$TRUNCATED" = "true" ]; then
+            eligible=false
+          fi
+          if [ "$MERGE" = "success" ]; then
+            line="Merged $PR_URL at $HEAD_SHA. Nothing is released by a merge: the next release tag ships it (docs/DELIVERY.md)."
+          elif [ "$TOOLCHAIN_STEP" = "success" ] && [ -n "$TOOLCHAIN" ]; then
+            if [ "$LABELLED" = "success" ]; then labelled="It is labelled daily-run."; else labelled="Labelling it daily-run failed ($LABELLED): label it by hand."; fi
+            line="Left for the daily run: $PR_URL moves $TOOLCHAIN: the build toolchain, what it runs, or an indirect update, none of which this job merges. $labelled"
+          elif [ "$METADATA" != "success" ]; then
+            line="Left for review: $PR_URL. Its update type could not be read ($METADATA)."
+          elif [ "$BELOW_ONE" != "success" ]; then
+            line="Left for review: $PR_URL. Its updated dependencies could not be read ($BELOW_ONE)."
+          elif [ "$TOOLCHAIN_STEP" != "success" ]; then
+            line="Left for review: $PR_URL. Whether it moves the build toolchain, what that runs, or an indirect dependency could not be read ($TOOLCHAIN_STEP)."
+          elif [ -n "$HELD" ]; then
+            line="Left for review: $PR_URL updates $HELD. Below 1.0, npm's ^ treats a minor update as breaking, and below 0.1 a patch too (a version that cannot be read, shown as it came or as ?, counts as below 0.1), so such an update waits for a person."
+          elif [ "$MERGE" = "skipped" ] && [ "$eligible" != "true" ]; then
+            line="Left for review: $PR_URL is $UPDATE_TYPE, maintainer changes: $MAINTAINER_CHANGES, description truncated: $TRUNCATED. Only a patch or minor update whose maintainers did not change and whose description is complete is merged."
+          elif [ "$BASE_CURRENT" = "false" ]; then
+            line="Left for review: $PR_URL was tested on main at $TESTED_BASE, but main is now at $MAIN_HEAD, so it was not merged: a squash onto the newer main would be untested. It waits for a rebase onto main, whose checks run again. Comment @dependabot rebase on it; Dependabot rebases by itself only on conflict."
+          elif [ "$BASE_CURRENT" != "true" ]; then
+            line="Left for review: $PR_URL. Whether main moved since its checks ran could not be read (the step's log says why), so it was not merged."
+          else
+            line="Left for review: GitHub did not merge $PR_URL ($MERGE). The merge step's log says why."
+          fi
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"

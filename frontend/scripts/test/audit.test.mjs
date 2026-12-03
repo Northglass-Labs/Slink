@@ -1,6 +1,7 @@
 // The npm audit gate (scripts/audit.mjs), ported with its tests from the
 // maintainers' other repositories, where review found the cases below.
 import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   ACCEPT_LIST,
@@ -24,6 +25,9 @@ const report = (vulnerabilities) => JSON.stringify({ vulnerabilities });
 const empty = report({});
 const devOnly = (severity) => report({ tool: { name: "tool", severity, via: [advisory(severity)] } });
 const TODAY = "2026-12-02";
+
+// The frontend folder, from the running test file's own path (import.meta.url is not a file address in this environment).
+const frontend = () => join(dirname(expect.getState().testPath), "..", "..");
 
 const deps = (all, production, acceptText = null) => ({
   npmAudit: (omitDev) => (omitDev ? production : all),
@@ -149,14 +153,14 @@ describe("npm audit gate", () => {
   });
 
   it("keeps this repository's accept-list empty and well formed", () => {
-    const text = readFileSync(new URL(`../../${ACCEPT_LIST}`, import.meta.url), "utf8");
+    const text = readFileSync(join(frontend(), ACCEPT_LIST), "utf8");
     const list = parseAcceptList(text, TODAY);
     expect(list.problems).toEqual([]);
     expect(list.entries).toEqual([]);
   });
 
   it("is what npm run audit runs", () => {
-    const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
+    const pkg = JSON.parse(readFileSync(join(frontend(), "package.json"), "utf8"));
     expect(pkg.scripts.audit).toBe("node scripts/audit.mjs");
   });
 });

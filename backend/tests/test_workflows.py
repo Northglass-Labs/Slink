@@ -131,9 +131,26 @@ def test_only_the_merge_job_writes_in_the_workflows_a_pull_request_or_a_schedule
                 assert writes == {}, (name, job_name)
 
 
-def test_name_no_secret_in_the_workflows_a_pull_request_or_a_schedule_starts():
+def strings_in(value):
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [text for item in value for text in strings_in(item)]
+    if isinstance(value, dict):
+        return [text for key, item in value.items() for text in (key, *strings_in(item))]
+    return []
+
+
+def test_name_no_secret_in_the_workflows_a_pull_request_or_a_schedule_starts(flows):
+    # The `secrets` context in any expression, however YAML wrote it (escapes are decoded by then), in any letter
+    # case; and no job hands its caller's secrets on. The secret-scan job's own id, `secrets`, is no expression.
     for name in ("ci.yml", "audit.yml"):
-        assert not re.search(r"secrets", (ROOT / ".github" / "workflows" / name).read_text(), re.I), name
+        for text in strings_in(flows[name].value):
+            for expression in re.findall(r"\$\{\{(.*?)\}\}", text, re.S):
+                assert not re.search(r"secrets", expression, re.I), (name, expression)
+        for job_name, job in flows[name].value["jobs"].items():
+            assert "secrets" not in job, (name, job_name)
+            assert not any("secrets" in step for step in job.get("steps", [])), (name, job_name)
 
 
 def test_check_out_without_keeping_the_token(flows):
@@ -543,10 +560,10 @@ def test_reads_this_repositorys_own_frontend_lockfile(toolchain):
 def test_labels_a_held_update_daily_run_with_the_jobs_own_token(flows, tmp_path):
     label = step(merge_job(flows), id="daily-run")
     env = {"GH_TOKEN": "stand-in", "GH_REPO": "example/app", "PR_URL": "https://github.com/example/app/pull/7"}
-    create = (
-        "label create daily-run --force --color 5319E7 --description "
-        "Left for the daily maintenance run: a build toolchain or indirect update the merge job does not merge"
-    )
+    # GitHub refuses a label description over 100 characters.
+    description = "Left for the daily run: a build toolchain or indirect update, not merged by the bot"
+    assert len(description) <= 100
+    create = f"label create daily-run --force --color 5319E7 --description {description}"
     add = "pr edit https://github.com/example/app/pull/7 --add-label daily-run"
     assert run_step(tmp_path, label["run"], {**env, "PATH": fake_gh(tmp_path, {create: "", add: ""})})["status"] == 0
     assert run_step(tmp_path, label["run"], {**env, "PATH": fake_gh(tmp_path, {create: None, add: ""})})["status"] != 0

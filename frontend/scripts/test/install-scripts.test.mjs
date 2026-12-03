@@ -2,6 +2,7 @@
 // install scripts off, and a new package that declares one fails here, for a
 // person to decide. Ported from the maintainers' other repositories.
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { packagesWithInstallScripts } from "../lib/install-scripts.mjs";
 
@@ -36,7 +37,9 @@ describe("install scripts", () => {
   });
 
   it("lists in package.json's installScripts exactly the packages whose install scripts the lockfile records", () => {
-    const read = (file) => JSON.parse(readFileSync(new URL(`../../${file}`, import.meta.url), "utf8"));
+    // The frontend folder, from this file's own path (import.meta.url is not a file address in this environment).
+    const frontend = join(dirname(expect.getState().testPath), "..", "..");
+    const read = (file) => JSON.parse(readFileSync(join(frontend, file), "utf8"));
     const listed = [...(read("package.json").installScripts ?? [])].sort();
     expect(packagesWithInstallScripts(read("package-lock.json"))).toEqual(listed);
     expect(listed).toEqual(["fsevents"]);

@@ -1,0 +1,738 @@
+#!/usr/bin/env python3
+"""python scripts/workflow_pins.py [--online]
+
+Checks every workflow's actions against .github/workflow-pins.json and prints
+one JSON line. Exits 1 with every problem, one sentence each. An accepted
+advisory past its expiry is a warning, not a problem.
+
+  (none)    Offline. Every action is pinned to a commit with its full version in
+            a comment (owner/name@<40 hex> # vX.Y.Z, as Dependabot writes it),
+            is on the pins' list, is at or above the minimum version the pins
+            set for it, and has one commit and one version wherever it is used.
+            No workflow is started by pull_request_target or workflow_run, and
+            none names ACTIONS_ALLOW_UNSECURE_COMMANDS. Workflows are read as
+            YAML, and what YAML readers disagree on is refused outright.
+  --online  The offline check, then GitHub's API (GH_TOKEN is sent when set; a
+            public action needs none): each version's tag must be its pinned
+            commit, an annotated tag peeled, since a fork's commit shares the
+            action repository's object store and would run under its name; and
+            GitHub's advisory database (reviewed, malware and unreviewed
+            advisories) must have nothing for any pinned version, but an
+            advisory the owner accepted in the pins' acceptedAdvisories for that
+            action, through its expiry day (30 days at most), and never malware.
+            Each request is made again on a rate limit, a server error or a
+            network error, four tries at most, every request of a run sharing
+            one budget of 6 min; giving up, the check fails closed.
+
+Ported from the maintainers' application template, whose reviews found the
+cases its tests hold (backend/tests/test_workflow_pins.py). Left out: its pins
+of whole jobs and its allow-list for jobs that can see a deploy secret, since
+no job here can; backend/tests/test_workflows.py holds the release workflow to
+running no package code instead.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from urllib.parse import quote
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+
+PINS_FILE = ".github/workflow-pins.json"
+
+# NEL, LS and PS are a line break to PyYAML and libyaml and none to the YAML 1.2
+# readers GitHub's tools use, so a comment to one is a key to another; also a
+# byte-order mark past the start, every other control character but tab, LF and
+# CR, and a CR that no LF follows.
+STRAY = re.compile("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f  ]|\r(?!\n)|(?<!^)﻿")
+
+PINNED_ACTION = re.compile(r"^([\w.-]+/[\w.-]+(?:/[\w.-]+)*)@([0-9a-f]{40})$", re.ASCII)
+VERSION = re.compile(r"^v\d+\.\d+\.\d+$", re.ASCII)
+LOCAL_WORKFLOW = re.compile(r"^\./\.github/workflows/[^/@\s]+$")
+
+# Triggers that run a workflow with the base repository's secrets and a write
+# token on what a pull request or another run controls. No workflow here needs one.
+UNSAFE_EVENTS = ("pull_request_target", "workflow_run")
+
+API_ATTEMPTS = 4
+API_MAX_WAIT_S = 60
+GITHUB_API_BUDGET_S = 6 * 60
+GITHUB_API_TIMEOUT_S = 30
+
+GHSA = re.compile(r"^GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}$")
+DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
+ACCEPTED_DAYS = 30
+MALWARE = re.compile(r"\bmalware\b", re.IGNORECASE)
+ADVISORY_TYPES = ("reviewed", "malware", "unreviewed")
+ENTRY_KEYS = ("advisory", "action", "approved", "expires", "why")
+
+
+@dataclass
+class Uses:
+    value: str
+    comment: str
+
+
+@dataclass
+class Workflow:
+    name: str
+    value: dict
+    uses: list
+    problems: list
+
+
+@dataclass
+class Pins:
+    actions: list
+    minimums: dict
+    accepted_advisories: object
+
+
+@dataclass
+class ActionRef:
+    action: str
+    sha: str
+    version: str
+
+
+@dataclass
+class Answer:
+    status: int
+    json: object = None
+    retry_after: str | None = None
+    rate_limit_remaining: str | None = None
+    rate_limit_reset: str | None = None
+
+
+def first_line(text) -> str:
+    return str(text).split("\n")[0]
+
+
+# --- Reading YAML ---------------------------------------------------------------------------------------------------
+
+
+class _Reader:
+    """Builds plain values from PyYAML's events: every scalar is the text YAML gives it, never a type a resolver
+    guesses (YAML 1.1 reads `on` as true), and what no workflow needs is refused rather than resolved."""
+
+    def __init__(self, events, lines):
+        self.events = events
+        self.at = 0
+        self.lines = lines
+        self.problems = []
+        self.uses = []
+
+    def peek(self):
+        return self.events[self.at]
+
+    def take(self):
+        event = self.events[self.at]
+        self.at += 1
+        return event
+
+    def comment_after(self, event) -> str:
+        end = event.end_mark
+        if end.line >= len(self.lines):
+            return ""
+        match = re.match(r"\s+#(.*)$", self.lines[end.line][end.column :])
+        return match.group(1).strip() if match else ""
+
+    def node(self):
+        event = self.take()
+        if isinstance(event, yaml.AliasEvent):
+            self.problems.append(f"it uses the YAML alias *{event.anchor}")
+            return None
+        if getattr(event, "anchor", None):
+            self.problems.append(f"it uses the YAML anchor &{event.anchor}")
+        if getattr(event, "tag", None) is not None:
+            self.problems.append(f"it gives a value the explicit tag {event.tag}")
+        if isinstance(event, yaml.ScalarEvent):
+            # An empty plain value (`push:`) is null, as YAML 1.2 reads it; every other scalar is its text.
+            return None if event.value == "" and event.style is None else event.value
+        if isinstance(event, yaml.SequenceStartEvent):
+            items = []
+            while not isinstance(self.peek(), yaml.SequenceEndEvent):
+                items.append(self.node())
+            self.take()
+            return items
+        if isinstance(event, yaml.MappingStartEvent):
+            mapping = {}
+            while not isinstance(self.peek(), yaml.MappingEndEvent):
+                key_event = self.peek()
+                key = self.node()
+                value_event = self.peek()
+                value = self.node()
+                if not isinstance(key_event, yaml.ScalarEvent) or not isinstance(key, str):
+                    self.problems.append("it has a key that is not text")
+                    continue
+                if key == "<<":
+                    self.problems.append("it uses a YAML merge key (<<)")
+                if key in mapping:
+                    self.problems.append(f"it has the key {key} twice in one mapping")
+                mapping[key] = value
+                if key == "uses" and isinstance(value_event, yaml.ScalarEvent):
+                    self.uses.append(Uses(value=value, comment=self.comment_after(value_event)))
+            self.take()
+            return mapping
+        self.problems.append(f"it holds a YAML event this reader does not know ({type(event).__name__})")
+        return None
+
+
+def _parse(text: str):
+    """(value, problems, uses) for one YAML text; value is None when it could not be read."""
+    stray = STRAY.search(text)
+    if stray:
+        before = text[: stray.start()]
+        line = before.count("\n") + 1
+        column = stray.start() - before.rfind("\n")
+        return (
+            None,
+            [
+                f"it holds U+{ord(stray.group(0)[0]):04X} at line {line}, column {column}: a character YAML readers "
+                "disagree on (NEL, LS and PS are a line break to one and not to another), a byte-order mark past the "
+                "start, a control character or a lone carriage return"
+            ],
+            [],
+        )
+    source = text[1:] if text.startswith("﻿") else text
+    try:
+        events = list(yaml.parse(source, Loader=yaml.SafeLoader))
+    except yaml.YAMLError as error:
+        return None, [f"YAML reads it with an error ({first_line(error)})"], []
+    documents = sum(isinstance(event, yaml.DocumentStartEvent) for event in events)
+    if documents != 1:
+        return None, [f"it holds {documents} YAML documents, where a workflow is one"], []
+    reader = _Reader(events, source.split("\n"))
+    reader.take()  # the stream's start
+    reader.take()  # the document's start
+    value = reader.node()
+    if reader.problems:
+        return None, reader.problems, []
+    return value, [], reader.uses
+
+
+def read_yaml(text: str):
+    """(value, problems) for one YAML file read as a workflow is."""
+    value, problems, _ = _parse(text)
+    return value, problems
+
+
+def read_workflow(name: str, text: str) -> Workflow:
+    value, reasons, uses = _parse(text)
+
+    def refuse(what):
+        return f"{name}: {what}, so what it runs could not be judged: write the workflow without it"
+
+    if reasons:
+        return Workflow(name=name, value={}, uses=[], problems=[refuse(reason) for reason in reasons])
+    if not isinstance(value, dict):
+        return Workflow(name=name, value={}, uses=[], problems=[refuse("it is not a mapping at its top")])
+    problems = []
+    jobs = value.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        problems.append(refuse("it lists no jobs"))
+    for job_name, job in (jobs if isinstance(jobs, dict) else {}).items():
+        if not isinstance(job, dict):
+            problems.append(refuse(f"its job {job_name} is not a mapping"))
+        elif "steps" in job:
+            if not isinstance(job["steps"], list):
+                problems.append(refuse(f"the steps of its job {job_name} are not a list"))
+            else:
+                problems += [
+                    refuse(f"step {index + 1} of its job {job_name} is not a mapping")
+                    for index, step in enumerate(job["steps"])
+                    if not isinstance(step, dict)
+                ]
+        elif "uses" not in job:
+            problems.append(refuse(f"its job {job_name} has neither steps nor uses"))
+    return Workflow(name=name, value=value, uses=uses, problems=problems)
+
+
+def read_workflows(root: Path) -> list:
+    folder = Path(root) / ".github" / "workflows"
+    if not folder.is_dir():
+        return []
+    return [
+        read_workflow(path.name, path.read_text(encoding="utf-8"))
+        for path in sorted(folder.iterdir())
+        if path.suffix in (".yml", ".yaml")
+    ]
+
+
+def read_pins(root: Path) -> Pins:
+    data = json.loads((Path(root) / PINS_FILE).read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or set(data) != {"actions", "acceptedAdvisories"} or not isinstance(data["actions"], list):
+        raise ValueError(f'{PINS_FILE} must hold "actions" (a list of {{ action, minimum }}) and "acceptedAdvisories", and nothing else')
+    actions, minimums = [], {}
+    for entry in data["actions"]:
+        if not isinstance(entry, dict) or set(entry) != {"action", "minimum"} or not all(isinstance(entry[key], str) for key in entry):
+            raise ValueError(f"{PINS_FILE}: each action is {{ action, minimum }}, both text: {json.dumps(entry)}")
+        actions.append(entry["action"])
+        minimums[entry["action"]] = entry["minimum"]
+    return Pins(actions=actions, minimums=minimums, accepted_advisories=data["acceptedAdvisories"])
+
+
+# --- The rule, offline ----------------------------------------------------------------------------------------------
+
+
+def _texts(value):
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [text for item in value for text in _texts(item)]
+    if isinstance(value, dict):
+        return [text for key, item in value.items() for text in (key, *_texts(item))]
+    return []
+
+
+def _events(on):
+    if isinstance(on, str):
+        return [on]
+    if isinstance(on, list):
+        return [event for event in on if isinstance(event, str)]
+    if isinstance(on, dict):
+        return list(on)
+    return []
+
+
+def _version_parts(version: str):
+    return [int(part) for part in version[1:].split(".")]
+
+
+def _is_below(version: str, minimum: str) -> bool:
+    return _version_parts(version) < _version_parts(minimum)
+
+
+def action_pin_problems(workflows, actions, minimums) -> list:
+    problems = []
+    seen = {}
+    for workflow in workflows:
+        for use in workflow.uses:
+            value = use.value.strip()
+            if LOCAL_WORKFLOW.match(value):
+                continue
+            pinned = PINNED_ACTION.match(value)
+            if not pinned:
+                problems.append(
+                    f"{workflow.name}: it uses {json.dumps(use.value)}, which is not an action pinned to a commit "
+                    "(owner/name@<40 hex digits>): a tag or a branch moves, and a local or container action is code no pin holds"
+                )
+                continue
+            action, sha = pinned.group(1), pinned.group(2)
+            if action not in actions:
+                problems.append(
+                    f"{workflow.name}: it uses {action}, which is not on this repository's list of actions "
+                    f'({PINS_FILE}, "actions": {", ".join(actions) or "none"})'
+                )
+            comment = use.comment
+            if not VERSION.match(comment):
+                had = f"the comment {json.dumps('# ' + comment)}" if comment else "no comment"
+                problems.append(
+                    f"{workflow.name}: its {action}@{sha} has {had}, where it names its full version (# vX.Y.Z), "
+                    "which CI's tag check holds the commit to"
+                )
+                continue
+            minimum = minimums.get(action)
+            if minimum is None or not VERSION.match(minimum):
+                what = "no minimum version" if minimum is None else f"the minimum {json.dumps(minimum)}, not a full version (vX.Y.Z),"
+                problems.append(
+                    f"{workflow.name}: {action} has {what} in {PINS_FILE}: each action has one, at or below the version "
+                    "pinned now, and a pin below it fails"
+                )
+            elif _is_below(comment, minimum):
+                problems.append(
+                    f"{workflow.name}: its {action}@{sha} # {comment} is below the minimum version {minimum} that "
+                    f"{PINS_FILE} sets for it: a downgrade, which the tag check passes (an old version's tag is its "
+                    "commit), brings back what later versions fixed. Pin the action at or above it; lowering the "
+                    "minimum is a deliberate edit of the pins, never a way to make this pass"
+                )
+            seen.setdefault(action, set()).add(f"{sha} # {comment}")
+    for action, pins in seen.items():
+        if len(pins) > 1:
+            problems.append(f"{action} is pinned as {' and as '.join(sorted(pins))}: one commit and one version for an action, wherever it is used")
+    return problems
+
+
+def workflow_problems(workflows, pins: Pins, today: str | None = None) -> list:
+    problems = [problem for workflow in workflows for problem in workflow.problems]
+    problems += action_pin_problems(workflows, pins.actions, pins.minimums)
+    problems += accepted_advisory_problems(pins.accepted_advisories, pins.actions, today)
+    for workflow in workflows:
+        if any("ACTIONS_ALLOW_UNSECURE_COMMANDS" in text.upper() for text in _texts(workflow.value)):
+            problems.append(f"{workflow.name}: it names ACTIONS_ALLOW_UNSECURE_COMMANDS, which lets a step's output set any later step's env and PATH")
+        for event in _events(workflow.value.get("on")):
+            if event in UNSAFE_EVENTS:
+                problems.append(
+                    f"{workflow.name}: {event} starts it, which runs a workflow with the base repository's secrets and a "
+                    "write token on what a pull request or another run controls; no workflow here needs that"
+                )
+    return problems
+
+
+def action_refs(workflows) -> list:
+    refs = {}
+    for workflow in workflows:
+        for use in workflow.uses:
+            pinned = PINNED_ACTION.match(use.value.strip())
+            if pinned and VERSION.match(use.comment):
+                ref = ActionRef(action=pinned.group(1), sha=pinned.group(2), version=use.comment)
+                refs[f"{ref.action}@{ref.sha} # {ref.version}"] = ref
+    return sorted(refs.values(), key=lambda ref: (ref.action, ref.version))
+
+
+# --- The accepted advisories ----------------------------------------------------------------------------------------
+
+
+def _day_number(value):
+    if not isinstance(value, str) or not DAY.match(value):
+        return None
+    try:
+        return date.fromisoformat(value).toordinal()
+    except ValueError:
+        return None
+
+
+def _today_utc() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def _entry_problem(entry, actions, today: int) -> str:
+    if not isinstance(entry, dict):
+        return "is not a mapping of advisory, action, approved, expires and why"
+    extra = [key for key in entry if key not in ENTRY_KEYS]
+    approved = _day_number(entry.get("approved"))
+    expires = _day_number(entry.get("expires"))
+    if not (isinstance(entry.get("advisory"), str) and GHSA.match(entry["advisory"])):
+        return "names no GitHub advisory (GHSA-xxxx-xxxx-xxxx)"
+    if not isinstance(entry.get("action"), str) or entry["action"] not in actions:
+        return "names an action not on this repository's list"
+    if approved is None or expires is None:
+        return "has no owner's approval date and expiry, each a date written YYYY-MM-DD"
+    if expires <= approved or expires - approved > ACCEPTED_DAYS:
+        return f"expires {entry['expires']}, where an acceptance lasts {ACCEPTED_DAYS} days at most from the owner's approval ({entry['approved']})"
+    if approved > today:
+        return f"is approved for {entry['approved']}, a date still to come"
+    if not isinstance(entry.get("why"), str) or entry["why"].strip() == "":
+        return "gives no reason (why)"
+    if MALWARE.search(entry["why"]):
+        return "is for malware, by its reason: no entry covers malware, as the pinned commit itself is hostile; pin another commit"
+    if extra:
+        return f"has {', '.join(extra)}, which no one reviewed"
+    return ""
+
+
+def _entry_name(index: int, entry) -> str:
+    named = f" ({entry.get('advisory')} for {entry.get('action')})" if isinstance(entry, dict) else ""
+    return f"{PINS_FILE} acceptedAdvisories[{index}]{named}"
+
+
+def accepted_advisory_problems(entries, actions, today: str | None = None) -> list:
+    """Each entry is { advisory, action, approved, expires, why }: a GHSA id, an action on the list, the owner's
+    approval date (not after today), an expiry after it and 30 days at most after it, and a reason that is not
+    malware. One past its expiry is a warning, never a problem here: it accepts nothing online."""
+    if not isinstance(entries, list):
+        return [f"{PINS_FILE} acceptedAdvisories is not a list: write [] for none, or a list of {{ advisory, action, approved, expires, why }}"]
+    day = _day_number(today or _today_utc())
+    found = []
+    for index, entry in enumerate(entries):
+        what = _entry_problem(entry, actions, day)
+        if what:
+            found.append(f"{_entry_name(index, entry)} {what}")
+    return found
+
+
+def accepted_advisory_warnings(entries, actions, today: str | None = None) -> list:
+    if not isinstance(entries, list):
+        return []
+    day = _day_number(today or _today_utc())
+    return [
+        f"{_entry_name(index, entry)} expired on {entry['expires']} and accepts nothing: remove it, or the owner approves it again with new dates"
+        for index, entry in enumerate(entries)
+        if isinstance(entry, dict) and _entry_problem(entry, actions, day) == "" and _day_number(entry["expires"]) < day
+    ]
+
+
+def accepting_entries(entries, today: str | None = None) -> list:
+    day = _day_number(today or _today_utc())
+    return [
+        {"advisory": entry["advisory"], "action": entry["action"], "expires": entry["expires"]}
+        for entry in (entries if isinstance(entries, list) else [])
+        if isinstance(entry, dict)
+        and _entry_problem(entry, [str(entry.get("action"))], day) == ""
+        and _day_number(entry["expires"]) >= day
+    ]
+
+
+# --- The online checks ----------------------------------------------------------------------------------------------
+
+
+def action_tag_problems(refs, api) -> list:
+    """Whether each action's commit is its version's tag, as GitHub's API answers; fails closed on any answer or error
+    it cannot read."""
+    problems = []
+    for ref in refs:
+        owner, repository = ref.action.split("/")[:2]
+        where = f"{ref.action}@{ref.sha} # {ref.version}"
+        try:
+            answer = api(f"/repos/{owner}/{repository}/git/ref/tags/{quote(ref.version, safe='')}")
+            if answer.status == 404:
+                problems.append(f"{where}: {owner}/{repository} has no tag {ref.version}")
+                continue
+            target = answer.json.get("object") if isinstance(answer.json, dict) else None
+            target = target if isinstance(target, dict) else None
+            depth = 0
+            while answer.status == 200 and target is not None and target.get("type") == "tag" and depth < 5:
+                answer = api(f"/repos/{owner}/{repository}/git/tags/{target.get('sha')}")
+                target = answer.json.get("object") if isinstance(answer.json, dict) else None
+                target = target if isinstance(target, dict) else None
+                depth += 1
+            if answer.status != 200 or target is None or target.get("type") != "commit" or not isinstance(target.get("sha"), str):
+                problems.append(
+                    f"{where}: GitHub's answer for the tag {ref.version} could not be read (status {answer.status}), so "
+                    "the commit was not checked: the check fails closed"
+                )
+            elif target["sha"] != ref.sha:
+                problems.append(
+                    f"{where}: the tag {ref.version} of {owner}/{repository} is the commit {target['sha']}, not {ref.sha}; "
+                    "a commit of a fork runs under the action's name, so a workflow names the tag's commit"
+                )
+        except Exception as error:  # noqa: BLE001 - every failure fails closed, named
+            problems.append(f"{where}: GitHub could not be asked about the tag {ref.version} ({first_line(error)}): the check fails closed")
+    return problems
+
+
+def action_advisory_problems(refs, api, accepted=None, today: str | None = None) -> list:
+    """Any advisory GitHub's database has for a pinned version, but one an accepted entry covers (never malware); fails
+    closed on any answer or error it cannot read."""
+    accepting = {f"{entry['advisory']} {entry['action']}" for entry in accepting_entries(accepted or [], today)}
+    problems = []
+    for ref in refs:
+        where = f"{ref.action}@{ref.sha} # {ref.version}"
+        pinned = f"{'/'.join(ref.action.split('/')[:2])}@{ref.version[1:] if ref.version.startswith('v') else ref.version}"
+        for kind in ADVISORY_TYPES:
+            path = f"/advisories?ecosystem=actions&affects={quote(pinned, safe='')}&type={kind}&per_page=100"
+            try:
+                answer = api(path)
+                if answer.status != 200 or not isinstance(answer.json, list) or not all(isinstance(item, dict) for item in answer.json):
+                    problems.append(
+                        f"{where}: GitHub's advisory database could not be read for {pinned} ({kind}, status {answer.status}): the check fails closed"
+                    )
+                    continue
+                for advisory in answer.json:
+                    if advisory.get("withdrawn_at") is not None:
+                        continue
+                    ghsa, severity = advisory.get("ghsa_id"), advisory.get("severity")
+                    if kind == "malware":
+                        problems.append(
+                            f"{where}: GitHub's advisory database has {ghsa} ({severity}, malware) for {pinned}: "
+                            f"{first_line(advisory.get('summary'))}. The pinned commit itself is hostile: pin another commit. "
+                            f"An accepted entry never covers malware: {PINS_FILE}'s acceptedAdvisories is not consulted for it"
+                        )
+                        continue
+                    if f"{ghsa} {ref.action}" in accepting:
+                        continue
+                    fixed = [
+                        vulnerability.get("first_patched_version")
+                        for vulnerability in (advisory.get("vulnerabilities") or [])
+                        if isinstance(vulnerability, dict) and isinstance(vulnerability.get("first_patched_version"), str)
+                    ]
+                    fixed_in = f" (first fixed in {', '.join(fixed)})" if fixed else ""
+                    problems.append(
+                        f"{where}: GitHub's advisory database has {ghsa} ({severity}, {kind}) for {pinned}: "
+                        f"{first_line(advisory.get('summary'))}. Pin a version it does not affect{fixed_in}, "
+                        f"and raise the minimum in {PINS_FILE}"
+                    )
+            except Exception as error:  # noqa: BLE001 - every failure fails closed, named
+                problems.append(
+                    f"{where}: GitHub's advisory database could not be asked about {pinned} ({kind}: {first_line(error)}): the check fails closed"
+                )
+    return problems
+
+
+def _span(seconds: float) -> str:
+    return f"{int(seconds // 60)} min" if seconds % 60 == 0 else f"{round(seconds)} s"
+
+
+def _retry_after_seconds(value, now: float) -> float:
+    text = value.strip() if isinstance(value, str) else ""
+    if text == "":
+        return 0
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            seconds = parsedate_to_datetime(text).timestamp() - now
+        except (TypeError, ValueError, IndexError):
+            return 0
+    return seconds if math.isfinite(seconds) and seconds > 0 else 0
+
+
+def _retry_of(answer: Answer, attempt: int, now: float):
+    """(reason, wait) when an answer is asked again, None when it is passed on: a rate limit (a 403 or 429 with
+    x-ratelimit-remaining 0, a 429, or a 403 with Retry-After) or a server error. The wait is the backoff (1, 2, 4 s)
+    at least, longer when Retry-After asks or the primary limit resets later, and a minute at most; a reset further
+    away is not waited for."""
+    backoff = 2 ** (attempt - 1)
+    remaining = answer.rate_limit_remaining.strip() if isinstance(answer.rate_limit_remaining, str) else ""
+    if answer.status in (403, 429) and remaining == "0":
+        text = answer.rate_limit_reset.strip() if isinstance(answer.rate_limit_reset, str) else ""
+        reset = int(text) if re.fullmatch(r"\d+", text, re.ASCII) else None
+        at = f", resets at {datetime.fromtimestamp(reset, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}" if reset is not None else ""
+        until = reset - now + 1 if reset is not None else 0
+        return (f"rate limited ({answer.status}, x-ratelimit-remaining 0{at})", math.inf if until > API_MAX_WAIT_S else max(backoff, until))
+    secondary = answer.status == 403 and isinstance(answer.retry_after, str) and answer.retry_after.strip() != ""
+    if answer.status != 429 and not secondary and answer.status < 500:
+        return None
+    reason = f"server error ({answer.status})" if answer.status >= 500 else f"rate limited ({answer.status})"
+    return (reason, min(max(backoff, _retry_after_seconds(answer.retry_after, now)), API_MAX_WAIT_S))
+
+
+def retrying(api, attempts: int = API_ATTEMPTS, budget: float = GITHUB_API_BUDGET_S, now=time.time, sleep=time.sleep):
+    """GitHub's API through `api(path, timeout)`, each request asked again on a rate limit, a server error or a network
+    error, `attempts` tries at most, every request sharing one budget from the first: a wait that would end past it is
+    not begun, and no request is made, or given more time than is left, once it is spent. Giving up, it raises an error
+    naming what GitHub last answered, and each check fails closed on it."""
+    state = {"deadline": None, "last": "no answer in time"}
+
+    def call(path: str) -> Answer:
+        if state["deadline"] is None:
+            state["deadline"] = now() + budget
+        attempt = 1
+        while True:
+            left = state["deadline"] - now()
+            if left <= 0:
+                raise RuntimeError(f"{state['last']}, gave up after {_span(budget)}")
+            try:
+                answer = api(path, min(GITHUB_API_TIMEOUT_S, left))
+                retry = _retry_of(answer, attempt, now())
+                if retry is None:
+                    return answer
+            except Exception as error:  # noqa: BLE001 - a network error is asked again
+                retry = (f"network error ({first_line(error)})", 2 ** (attempt - 1))
+            reason, wait = retry
+            state["last"] = reason
+            if attempt >= attempts:
+                raise RuntimeError(f"{reason}, gave up after {attempts} tries")
+            if math.isinf(wait):
+                raise RuntimeError(f"{reason}, gave up: the reset is more than {_span(API_MAX_WAIT_S)} away")
+            if now() + wait >= state["deadline"]:
+                raise RuntimeError(f"{reason}, gave up after {_span(budget)}")
+            sleep(wait)
+            attempt += 1
+
+    return call
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102 - refuse, as the template's fetch does
+        raise urllib.error.HTTPError(req.full_url, code, f"redirect refused ({code})", headers, fp)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirects)
+
+
+def github_api_once(path: str, timeout: float) -> Answer:
+    headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "workflow-pins"}
+    token = os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(f"https://api.github.com{path}", headers=headers)
+    try:
+        with _OPENER.open(request, timeout=timeout) as response:
+            status, body, got = response.status, response.read(), response.headers
+    except urllib.error.HTTPError as error:
+        status, got = error.code, error.headers
+        try:
+            body = error.read()
+        except Exception:  # noqa: BLE001 - an unreadable body is no JSON
+            body = b""
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        parsed = None
+    return Answer(
+        status=status,
+        json=parsed,
+        retry_after=got.get("retry-after") if got else None,
+        rate_limit_remaining=got.get("x-ratelimit-remaining") if got else None,
+        rate_limit_reset=got.get("x-ratelimit-reset") if got else None,
+    )
+
+
+# --- The command ----------------------------------------------------------------------------------------------------
+
+
+def _command_text(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _fail(problems) -> int:
+    print(json.dumps({"ok": False, "problems": problems}))
+    for problem in problems:
+        sys.stderr.write(f"workflow-pins: {problem}\n")
+    return 1
+
+
+def main(argv=None, root: Path = ROOT) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        if len(argv) > 1 or (argv and argv[0] != "--online"):
+            raise ValueError("Usage: python scripts/workflow_pins.py [--online]")
+        online = argv == ["--online"]
+        workflows = read_workflows(root)
+        pins = read_pins(root)
+        problems = workflow_problems(workflows, pins)
+        refs = action_refs(workflows)
+        warnings = accepted_advisory_warnings(pins.accepted_advisories, pins.actions)
+        for warning in warnings:
+            sys.stderr.write(f"workflow-pins: warning: {warning}\n")
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                print(f"::warning title=An accepted advisory has expired::{_command_text(warning)}")
+        accepting = accepting_entries(pins.accepted_advisories)
+        if online and not problems:
+            api = retrying(github_api_once)
+            problems += action_tag_problems(refs, api)
+            problems += action_advisory_problems(refs, api, accepted=pins.accepted_advisories)
+        if problems:
+            return _fail(problems)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "workflows": len(workflows),
+                    "actions": [f"{ref.action}@{ref.sha} # {ref.version}" for ref in refs],
+                    "tags": "each version's tag is its pinned commit"
+                    if online
+                    else "not checked here: CI's action-tags job asks GitHub that each version's tag is its pinned commit (--online)",
+                    "advisories": (
+                        "no advisory in GitHub's database affects any pinned version"
+                        + (", but those the owner has accepted until a date (accepted)" if accepting else "")
+                    )
+                    if online
+                    else "not checked here: CI's action-tags job asks GitHub's advisory database about each pinned version (--online)",
+                    "accepted": [f"{entry['advisory']} for {entry['action']} until {entry['expires']}" for entry in accepting],
+                    "warnings": warnings,
+                    "pins": PINS_FILE,
+                }
+            )
+        )
+        return 0
+    except Exception as error:  # noqa: BLE001 - every failure is reported as one
+        return _fail([str(error)])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

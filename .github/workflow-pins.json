@@ -1,0 +1,45 @@
+{
+  "actions": [
+    {
+      "action": "actions/attest-build-provenance",
+      "minimum": "v4.2.2"
+    },
+    {
+      "action": "actions/checkout",
+      "minimum": "v7.0.1"
+    },
+    {
+      "action": "actions/setup-node",
+      "minimum": "v7.1.0"
+    },
+    {
+      "action": "actions/setup-python",
+      "minimum": "v7.1.0"
+    },
+    {
+      "action": "aquasecurity/trivy-action",
+      "minimum": "v0.36.0"
+    },
+    {
+      "action": "dependabot/fetch-metadata",
+      "minimum": "v3.1.0"
+    },
+    {
+      "action": "docker/build-push-action",
+      "minimum": "v7.4.0"
+    },
+    {
+      "action": "docker/login-action",
+      "minimum": "v4.8.0"
+    },
+    {
+      "action": "docker/setup-buildx-action",
+      "minimum": "v4.4.1"
+    },
+    {
+      "action": "softprops/action-gh-release",
+      "minimum": "v3.0.4"
+    }
+  ],
+  "acceptedAdvisories": []
+}

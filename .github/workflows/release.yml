@@ -12,11 +12,13 @@ jobs:
   verify-source:
     name: Verify release source
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: release
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Require exact semver tag on reviewed main history
         shell: bash
         run: |
@@ -32,6 +34,7 @@ jobs:
     name: Build, scan, and publish container images
     needs: verify-source
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     environment: release
     permissions:
       contents: read
@@ -50,7 +53,9 @@ jobs:
             dockerfile: frontend/Dockerfile
             image: ghcr.io/northglass-labs/slink-frontend
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to GHCR
@@ -101,14 +106,16 @@ jobs:
   github-release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: release
     needs: build-and-publish
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Generate changelog
         id: changelog
         shell: bash
