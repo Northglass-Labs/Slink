@@ -268,7 +268,8 @@ def dockerfile_instructions(text):
 SECRET_MOUNT = re.compile(r"--mount[=\s]\S*?\btype=(?:secret|ssh)\b", re.I)
 
 
-BUILD_FILE = re.compile(r"(?:^|/)(?:Dockerfile|Containerfile)(?:\.[^/]*)?$|\.Dockerfile$")
+# In any letter case: BuildKit falls back to a lowercase `dockerfile`, and `file:` takes any name.
+BUILD_FILE = re.compile(r"(?:^|/)(?:dockerfile|containerfile)(?:\.[^/]*)?$|\.(?:dockerfile|containerfile)$", re.I)
 
 
 def is_build_file(name):

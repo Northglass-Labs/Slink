@@ -133,6 +133,34 @@ failed, 156 passed):
   reviewer and a `v*.*.*` rule on the `release` environment, protected `v*`
   tags, and a dependency review since the last tag before each release.
 
+## Review round 2 (2026-12-02)
+
+Correctness approved `bd3307f`; the bypass review held on a new class: a new
+nightly workflow with `packages: write` built `{{defaultContext}}:frontend`,
+so the build action passed the job's own token into the build, and the
+Dockerfile mounted it with `type=Secret`. Fixed with general rules, test
+first (red: 27 failed, 192 passed; then 3 failed, 104 passed for the
+build-file names):
+
+- A job whose token can write (its own permissions, else its workflow's:
+  `write-all`, any `write`, or none declared) is privileged and pinned whole,
+  like one that can see a secret; the merge job is pinned now.
+- `docker/build-push-action` builds a directory of this repository named as
+  its context (matrix values from the job's own matrix), never the Git
+  context, and never takes `github-token`. Checked against the pinned
+  action's source: it adds `GIT_AUTH_TOKEN` exactly when the context starts
+  with the Git context.
+- Dockerfiles are read as BuildKit reads them (continuations, `# escape=`,
+  any-case mount keys and types), every build file in the tree in any letter
+  case, and every file a build names.
+- The tests select workflows by trigger; a digest covering `env` and
+  `defaults`, a workflow's `env`/`defaults` naming secrets, and upper-case
+  build inputs each have a test; `tsconfig.node.json` includes
+  `vitest.config.ts`.
+- DELIVERY.md's known gaps say plainly that these checks are best effort
+  behind review, and that the release environment's reviewer and the tag
+  rules are the real protection.
+
 ## Next
 
 - Review, then merge pull request #70 (a maintainer's call).

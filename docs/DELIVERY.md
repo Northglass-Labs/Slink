@@ -228,9 +228,11 @@ or `secrets`, `secret-envs`, `secret-files`, `build-args`, `ssh` or
 the publishing token into an image build twice with every check passing:
 first through `secrets`, then with a new workflow that built
 `{{defaultContext}}:frontend`, so the action passed its own token, and
-mounted it with `RUN --mount=type=Secret`. Dockerfiles are read as BuildKit
-reads them: continuation lines joined (at the `# escape=` character when one
-is set), mount keys and types in any letter case.
+mounted it with `RUN --mount=type=Secret`. The mount check reads every file
+named like a Dockerfile or Containerfile, in any letter case, and a test
+holds that each file an image build names is one of them. It reads them as
+BuildKit does: continuation lines joined (at the `# escape=` character when
+one is set), mount keys and types in any letter case.
 
 Requests are retried on rate limits, server errors and network errors, four
 tries at most within a six-minute budget, and any answer the check cannot
