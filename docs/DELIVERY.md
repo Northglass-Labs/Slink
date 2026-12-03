@@ -241,20 +241,26 @@ too.
 - Every `--mount` in every build file (each file named like a Dockerfile or
   Containerfile, in any letter case, and each file an image build names,
   none behind a symbolic link) is a literal `cache`, `bind` or `tmpfs`, with
-  exactly one type and no `$`, quote, backtick or backslash in its options:
-  BuildKit expands an `ARG` and unquotes the options before it reads the
-  type. Instructions are read as BuildKit reads them: continuation lines
-  joined (at the `# escape=` character when one is set), keys and types in
-  any letter case.
+  exactly one type, and its options hold only letters, digits and
+  `. _ / = , : @ + -`, ending at a space, a tab or the end of the
+  instruction: BuildKit expands an `ARG` and unquotes the options before it
+  reads the type, and keeps the last type. Instructions are read as
+  BuildKit's parser reads them: lines end only at a newline; a line ending
+  in the escape character continues on the next with nothing inserted and
+  the next line's leading whitespace kept; blank and comment lines inside an
+  instruction are skipped; the escape character is a backslash, or the one
+  a `# escape=` directive at the top names (directives end at the first
+  line that is not one); keys and types in any letter case.
 - A `# syntax=` line names only `docker/dockerfile` pinned by digest: the
   frontend image runs inside the build.
 
 The reviews of this pull request passed the publishing token into an image
-build three times with every check passing: through `secrets`; with a new
+build four times with every check passing: through `secrets`; with a new
 workflow that built `{{defaultContext}}:frontend` and mounted the token with
-`RUN --mount=type=Secret`; and with a matrix dimension that left one
-combination without a context, an `ARG` or a quote in a mount's type, and a
-symlinked context. Each rule above closes one of them as a class.
+`RUN --mount=type=Secret`; with a matrix dimension that left one combination
+without a context, an `ARG` or a quote in a mount's type, and a symlinked
+context; and with a mount split across a continuation line. Each rule above
+closes one of them as a class.
 
 Requests are retried on rate limits, server errors and network errors, four
 tries at most within a six-minute budget, and any answer the check cannot

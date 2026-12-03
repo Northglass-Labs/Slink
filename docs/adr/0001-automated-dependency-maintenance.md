@@ -140,6 +140,15 @@ design round: after it, a hold needs a concrete bypass of the rules in
 `docs/DELIVERY.md` ("What reaches an image build"); the rest is the
 documented residual behind the owner's `release` environment.
 
+The final delta found one such bypass: a mount split across a continuation
+line, `--mount=type=cache,target=/root/.npm,\` then `type=secret,id=t ...`,
+with or without an empty line between, passed, since the check joined lines
+with a space and ended an instruction at a blank line, while BuildKit joins
+with nothing inserted, skips blank and comment lines, and keeps a mount's
+last type. The reader now follows BuildKit's parser line for line (lines end
+only at a newline, Go's whitespace, its directive rules), and a mount's
+options are an allowlist of characters.
+
 ## Consequences
 
 - A passing frontend patch or minor update reaches `main` with nobody

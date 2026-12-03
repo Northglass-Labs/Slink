@@ -236,31 +236,62 @@ def test_every_locked_package_carries_its_hashes(lock_name):
     assert unhashed_entries(read(f"backend/{lock_name}")) == []
 
 
-def dockerfile_instructions(text):
-    """A Dockerfile's instructions, each on one line: continuation lines joined at the escape character, `\\` or the
-    one a leading `# escape=` directive names, and comment lines inside an instruction dropped, as BuildKit reads it."""
-    escape = "\\"
-    for line in text.splitlines():
-        directive = re.match(r"^#\s*escape\s*=\s*(\S)\s*$", line, re.I)
-        if directive:
-            escape = directive.group(1)
-            continue
-        if line.strip() and not line.lstrip().startswith("#"):
+# Go's unicode.IsSpace, which BuildKit's parser trims with: Python's own whitespace differs (it adds \x1c to \x1f).
+GO_SPACE = "".join(map(chr, [0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000]))
+# BuildKit's directive pattern, with Go's \s (ASCII only); directive names in any letter case.
+DIRECTIVE = re.compile(r"#[\t\n\f\r ]*([a-zA-Z][a-zA-Z0-9]*)[\t\n\f\r ]*=[\t\n\f\r ]*(.+?)[\t\n\f\r ]*")
+
+
+def _escape_character(lines):
+    """The escape character, as BuildKit's directive parser finds it: directives are read from the top until the first
+    line that is not one (a blank line, a comment, an instruction or an unknown directive), each line trimmed of
+    leading whitespace; a repeated or unknown escape character fails the build, and fails here too."""
+    escape, seen = "\\", set()
+    for line in lines:
+        match = DIRECTIVE.fullmatch(line.lstrip(GO_SPACE))
+        if not match or match.group(1).lower() not in ("escape", "syntax", "check"):
             break
-    instructions, current = [], ""
-    for line in text.splitlines():
-        if current and line.lstrip().startswith("#"):
+        name = match.group(1).lower()
+        if name in seen:
+            raise ValueError(f"only one {name} parser directive can be used")
+        seen.add(name)
+        if name == "escape":
+            if match.group(2) not in ("\\", "`"):
+                raise ValueError(f"invalid escape character {match.group(2)!r}")
+            escape = match.group(2)
+    return escape
+
+
+def dockerfile_instructions(text):
+    """A Dockerfile's instructions as BuildKit's parser reads them (frontend/dockerfile/parser): lines end only at a
+    newline, each trimmed of a trailing carriage return, and the first of the file of a byte-order mark. An instruction
+    starts at a line that is neither blank nor a comment, trimmed of its leading whitespace. A line ending in the escape
+    character (and any spaces or tabs after it) continues on the next: the escape character is dropped and the next
+    line appended with nothing inserted, its leading whitespace kept; blank and comment lines inside an instruction are
+    skipped. The escape character is a backslash, or the one a `# escape=` directive at the top names."""
+    lines = [line.rstrip("\r") for line in text.split("\n")]
+    if lines and lines[0].startswith(chr(0xFEFF)):
+        lines[0] = lines[0][1:]
+    continues = re.compile(re.escape(_escape_character(lines)) + r"[ \t]*\Z")
+    instructions, index = [], 0
+    while index < len(lines):
+        line = lines[index].lstrip(GO_SPACE)
+        index += 1
+        if line.startswith("#"):
+            line = ""
+        ended = not continues.search(line)
+        line = continues.sub("", line)
+        if ended and line == "":
             continue
-        stripped = line.rstrip()
-        if stripped.endswith(escape):
-            current += stripped[: -len(escape)] + " "
-            continue
-        current += line
-        if current.strip():
-            instructions.append(current.strip())
-        current = ""
-    if current.strip():
-        instructions.append(current.strip())
+        while not ended and index < len(lines):
+            following = lines[index]
+            index += 1
+            bare = following.lstrip(GO_SPACE)
+            if bare.startswith("#") or bare == "":
+                continue
+            ended = not continues.search(following)
+            line += continues.sub("", following)
+        instructions.append(line)
     return instructions
 
 
@@ -305,23 +336,27 @@ def test_a_build_file_is_named_like_one_in_any_letter_case(name, build):
 
 # The mounts a build may make, by an allowlist: BuildKit expands an ARG in a mount's options and unquotes them (CSV and
 # its word lexer) before it reads the type, so `type=$T` or `type="secret"` is a secret mount to it (the round-3
-# reviews). A `$`, a quote, a backtick or a backslash anywhere in a mount's options fails, and so does a mount without
-# exactly one literal type of cache, bind or tmpfs (BuildKit lowercases keys and types), or one not given as
-# --mount=<options>.
+# reviews). A mount's options may hold only letters, digits and . _ / = , : @ + -, and must end at a space, a tab or
+# the end of the instruction: anything else (a `$`, a quote, a backtick, a backslash, a control or non-ASCII
+# character) fails, since BuildKit may read it, or where the word ends, differently. So does a mount without exactly
+# one literal type of cache, bind or tmpfs (BuildKit lowercases keys and types, and keeps the last type), or one not
+# given as --mount=<options>.
 MOUNT_TYPES = ("cache", "bind", "tmpfs")
+MOUNT_OPTIONS = re.compile(r"[A-Za-z0-9._/=,:@+-]*")
 
 
 def mount_problems(instruction):
     """Every `--mount` in an instruction that is not a literal cache, bind or tmpfs mount, with why."""
     problems = []
-    for match in re.finditer(r"--mount(\S*)", instruction, re.I):
-        rest = match.group(1)
+    for match in re.finditer(r"--mount", instruction, re.I):
+        rest = instruction[match.end():]
         if not rest.startswith("="):
-            problems.append(f"{match.group(0)}: not given as --mount=<options>")
+            problems.append(f"{instruction[match.start():match.start() + 40]!r}: not given as --mount=<options>")
             continue
-        options = rest[1:]
-        if re.search(r"[$\"'`\\]", options):
-            problems.append(f"{match.group(0)}: a $, quote, backtick or backslash, which BuildKit expands before it reads the type")
+        options = MOUNT_OPTIONS.match(rest, 1).group(0)
+        after = rest[1 + len(options):2 + len(options)]
+        if after not in ("", " ", "\t"):
+            problems.append(f"--mount={options}{after!r}: only letters, digits and . _ / = , : @ + - may be in a mount's options")
             continue
         types = [value for key, _, value in (option.partition("=") for option in options.split(",")) if key.strip().lower() == "type"]
         if len(types) != 1 or types[0].strip().lower() not in MOUNT_TYPES:

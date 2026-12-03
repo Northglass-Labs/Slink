@@ -183,6 +183,13 @@ first (red: 24 failed, 262 passed; green: 286):
 - DELIVERY.md lists the rules in one place ("What reaches an image build").
   The coordinator set this as the last design round: a further hold needs
   a concrete bypass of those rules.
+- Final delta (2026-12-03): one bypass, a mount split across a continuation
+  line (with or without an empty line between). Fixed test first (red: 13
+  failed, 93 passed; green: 300): the Dockerfile reader follows BuildKit's
+  parser (no inserted space, the next line's leading whitespace kept, blank
+  and comment lines skipped, lines end only at a newline, its directive
+  rules), and a mount's options are an allowlist of characters ending at a
+  space, a tab or the instruction's end.
 
 ## Next
 
