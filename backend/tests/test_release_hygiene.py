@@ -16,9 +16,97 @@ def read(path: str) -> str:
     return (ROOT / path).read_text()
 
 
-def test_internal_agent_instruction_files_are_not_in_public_tree():
-    assert not (ROOT / "AGENTS.md").exists()
-    assert not (ROOT / "CLAUDE.md").exists()
+# What no public doc may hold: a home directory, an agent's scratch folder or other
+# local path, a private network address or name, or a mail address but the
+# project's contact, GitHub's noreply addresses and example placeholders.
+PRIVATE_DETAIL = re.compile(
+    r"/Users/|/home/[a-z]|~/|\$HOME/|\$\{HOME\}|/private/tmp/|/private/var/|/var/folders/|[A-Za-z]:\\Users|"
+    r"\b192\.168\.\d|\b10\.\d+\.\d+\.\d+|\b172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|"
+    r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|\bfd7a:115c:a1e0:|"
+    r"\.ts\.net\b|\.home\.arpa\b|\.(?:local|lan|internal)\b(?![.-])",
+    re.IGNORECASE,
+)
+MAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+ALLOWED_MAIL = re.compile(
+    r"hello@northglass\.io|[A-Za-z0-9._%+-]+@users\.noreply\.github\.com|[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)*example\.(?:com|org|net)",
+    re.IGNORECASE,
+)
+
+
+def private_details(text):
+    found = [match.group(0) for match in PRIVATE_DETAIL.finditer(text)]
+    found += [match.group(0) for match in MAIL.finditer(text) if not ALLOWED_MAIL.fullmatch(match.group(0))]
+    return found
+
+
+def tracked_docs():
+    """Every Markdown file the repository tracks; outside a Git checkout, every one under the root but build output."""
+    listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z", "--", "*.md"], capture_output=True, text=True, check=False)
+    if listed.returncode == 0 and listed.stdout:
+        return [ROOT / name for name in listed.stdout.split("\0") if name]
+    skipped = {"node_modules", ".venv", ".git", "dist", ".pytest_cache"}
+    return [path for path in ROOT.rglob("*.md") if not skipped & set(path.relative_to(ROOT).parts)]
+
+
+def test_agent_instructions_delivery_doc_and_progress_record_are_in_the_tree():
+    # AGENTS.md is the cross-agent and contributor source; CLAUDE.md only imports it.
+    assert (ROOT / "AGENTS.md").is_file()
+    assert "@AGENTS.md" in read("CLAUDE.md").splitlines()
+    assert (ROOT / "docs/DELIVERY.md").is_file()
+    assert (ROOT / ".claude/context/progress.md").is_file()
+    assert list((ROOT / "docs/adr").glob("0001-*.md"))
+    gitignore = read(".gitignore").splitlines()
+    # The rest of .claude/context/ stays local; the progress record is tracked.
+    assert ".claude/context/" not in gitignore
+    assert ".claude/context/*" in gitignore
+    assert "!.claude/context/progress.md" in gitignore
+
+
+def test_no_tracked_doc_holds_a_private_detail():
+    docs = tracked_docs()
+    names = {path.relative_to(ROOT).as_posix() for path in docs}
+    assert {"AGENTS.md", "CLAUDE.md", "README.md", "CONTRIBUTING.md", "docs/DELIVERY.md", ".claude/context/progress.md"} <= names
+    found = {path.relative_to(ROOT).as_posix(): private_details(path.read_text()) for path in docs}
+    assert {name: details for name, details in found.items() if details} == {}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "see /Users/someone/Projects/x",
+        "mail someone@gmail.com",
+        "write to someone@company.co.uk",
+        "ssh 192.168.0.10",
+        "host dev.tail1234.ts.net",
+        "files in ~/Projects",
+        "the box at 100.101.102.103",
+        "an agent's /private/tmp/claude-501/scratch file",
+        "macOS's /var/folders/ab/xyz/T file",
+        "under $HOME/Projects",
+        "under ${HOME}/Projects",
+        "the bridge at 172.20.1.5",
+        "tailnet fd7a:115c:a1e0::1",
+        "nas.home.arpa",
+        "router.lan",
+        "db.internal",
+    ],
+)
+def test_the_private_detail_check_finds_what_it_is_for(text):
+    assert private_details(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "hello@northglass.io, https://github.com/Northglass-Labs/Slink",
+        "12345+someone@users.noreply.github.com",
+        "admin@example.com and ops@mail.example.org",
+        "172.15.0.1 and 172.32.0.1 are public",
+        "the CLAUDE.local.md file",
+    ],
+)
+def test_the_private_detail_check_passes_what_is_public(text):
+    assert private_details(text) == []
 
 
 def test_sensitive_runtime_outputs_and_local_environments_are_ignored():
@@ -76,6 +164,427 @@ def test_production_python_dependencies_exclude_test_tools():
     assert "--hash=sha256:" in development_lock
     assert "--require-hashes -r requirements.lock" in read("backend/Dockerfile")
     assert "--require-hashes -r requirements-dev.lock" in read("backend/Dockerfile")
+
+
+LOCK_COMMAND = "#    uv pip compile --universal --python-version 3.12 --generate-hashes {source} -o {lock}"
+
+
+def locked_versions(lock_name):
+    """Each package a hash lock pins: its normalized name, with every (version, marker) it is pinned at."""
+    found = {}
+    for line in read(f"backend/{lock_name}").splitlines():
+        match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?==(\S+?)(?:\s*;\s*(.*?))?\s*\\$", line)
+        if match:
+            name = re.sub(r"[-_.]+", "-", match.group(1)).lower()
+            found.setdefault(name, []).append((match.group(2), match.group(3) or ""))
+    return found
+
+
+def declared(source_name):
+    from packaging.requirements import Requirement
+
+    requirements = []
+    for line in read(f"backend/{source_name}").splitlines():
+        text = line.split("#", 1)[0].strip()
+        if text and not text.startswith("-r "):
+            requirements.append(Requirement(text))
+    return requirements
+
+
+@pytest.mark.parametrize(
+    "source, lock_name, sources",
+    [
+        ("requirements.txt", "requirements.lock", ["requirements.txt"]),
+        ("requirements-dev.txt", "requirements-dev.lock", ["requirements.txt", "requirements-dev.txt"]),
+    ],
+)
+def test_each_hash_lock_satisfies_what_its_requirements_declare(source, lock_name, sources):
+    # CI and the images install the locks, never requirements*.txt. Dependabot's pip
+    # updates edit requirements*.txt alone, so a lock that no longer satisfies them
+    # ships versions nobody declared (2026-11: FastAPI 0.135.2 shipped against a
+    # declared 0.165.0). Regenerate the locks (CONTRIBUTING.md, "Dependency locks").
+    assert read(f"backend/{lock_name}").splitlines()[1] == LOCK_COMMAND.format(source=source, lock=lock_name)
+    pinned = locked_versions(lock_name)
+    unsatisfied = []
+    for source_name in sources:
+        for requirement in declared(source_name):
+            name = re.sub(r"[-_.]+", "-", requirement.name).lower()
+            versions = pinned.get(name, [])
+            if not versions or not all(requirement.specifier.contains(version, prereleases=True) for version, _ in versions):
+                unsatisfied.append(f"{requirement} (locked: {', '.join(version for version, _ in versions) or 'nothing'})")
+    assert unsatisfied == [], f"{lock_name} does not satisfy {', '.join(sources)}: {'; '.join(unsatisfied)}"
+
+
+def unhashed_entries(text):
+    """The entries of a hash lock with no sha256 hash of their own: each is a block from its `name==version` line to
+    the next."""
+    blocks = re.split(r"\n(?=[A-Za-z0-9])", text)
+    entries = [block for block in blocks if re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[^\]]*\])?==\S", block)]
+    return [block.split()[0] for block in entries if not re.search(r"^\s+--hash=sha256:[0-9a-f]{64}\b", block, re.M)]
+
+
+def test_the_hash_check_names_an_entry_without_one():
+    hashed = "    --hash=sha256:" + "a" * 64 + "\n"
+    text = "# header\nalpha==1.0 \\\n" + hashed + "    # via x\nbeta==2.0\n    # via y\ngamma[extra]==3.0 \\\n" + hashed
+    assert unhashed_entries(text) == ["beta==2.0"]
+
+
+@pytest.mark.parametrize("lock_name", ["requirements.lock", "requirements-dev.lock"])
+def test_every_locked_package_carries_its_hashes(lock_name):
+    # --require-hashes refuses an unhashed entry only at install time; this names it first.
+    assert locked_versions(lock_name), lock_name
+    assert unhashed_entries(read(f"backend/{lock_name}")) == []
+
+
+# Go's unicode.IsSpace, which BuildKit's parser trims with: Python's own whitespace differs (it adds \x1c to \x1f).
+GO_SPACE = "".join(map(chr, [0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000]))
+# BuildKit's directive pattern, with Go's \s (ASCII only); directive names in any letter case.
+DIRECTIVE = re.compile(r"#[\t\n\f\r ]*([a-zA-Z][a-zA-Z0-9]*)[\t\n\f\r ]*=[\t\n\f\r ]*(.+?)[\t\n\f\r ]*")
+
+
+def _escape_character(lines):
+    """The escape character, as BuildKit's directive parser finds it: directives are read from the top until the first
+    line that is not one (a blank line, a comment, an instruction or an unknown directive), each line trimmed of
+    leading whitespace; a repeated or unknown escape character fails the build, and fails here too."""
+    escape, seen = "\\", set()
+    for line in lines:
+        match = DIRECTIVE.fullmatch(line.lstrip(GO_SPACE))
+        if not match or match.group(1).lower() not in ("escape", "syntax", "check"):
+            break
+        name = match.group(1).lower()
+        if name in seen:
+            raise ValueError(f"only one {name} parser directive can be used")
+        seen.add(name)
+        if name == "escape":
+            if match.group(2) not in ("\\", "`"):
+                raise ValueError(f"invalid escape character {match.group(2)!r}")
+            escape = match.group(2)
+    return escape
+
+
+def dockerfile_instructions(text):
+    """A Dockerfile's instructions as BuildKit's parser reads them (frontend/dockerfile/parser): lines end only at a
+    newline, each trimmed of a trailing carriage return, and the first of the file of a byte-order mark. An instruction
+    starts at a line that is neither blank nor a comment, trimmed of its leading whitespace. A line ending in the escape
+    character (and any spaces or tabs after it) continues on the next: the escape character is dropped and the next
+    line appended with nothing inserted, its leading whitespace kept; blank and comment lines inside an instruction are
+    skipped. The escape character is a backslash, or the one a `# escape=` directive at the top names."""
+    lines = [line.rstrip("\r") for line in text.split("\n")]
+    if lines and lines[0].startswith(chr(0xFEFF)):
+        lines[0] = lines[0][1:]
+    continues = re.compile(re.escape(_escape_character(lines)) + r"[ \t]*\Z")
+    instructions, index = [], 0
+    while index < len(lines):
+        line = lines[index].lstrip(GO_SPACE)
+        index += 1
+        if line.startswith("#"):
+            line = ""
+        ended = not continues.search(line)
+        line = continues.sub("", line)
+        if ended and line == "":
+            continue
+        while not ended and index < len(lines):
+            following = lines[index]
+            index += 1
+            bare = following.lstrip(GO_SPACE)
+            if bare.startswith("#") or bare == "":
+                continue
+            ended = not continues.search(following)
+            line += continues.sub("", following)
+        instructions.append(line)
+    return instructions
+
+
+
+
+# In any letter case: BuildKit falls back to a lowercase `dockerfile`, and `file:` takes any name.
+BUILD_FILE = re.compile(r"(?:^|/)(?:dockerfile|containerfile)(?:\.[^/]*)?$|\.(?:dockerfile|containerfile)$", re.I)
+
+
+def is_build_file(name):
+    """Whether a path is named like a file an image build reads."""
+    return bool(BUILD_FILE.search(name))
+
+
+def build_files():
+    """Every Dockerfile, Containerfile and *.Dockerfile the repository tracks."""
+    listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, text=True, check=False)
+    names = [name for name in listed.stdout.split("\0") if name] if listed.returncode == 0 and listed.stdout else [
+        path.relative_to(ROOT).as_posix() for path in ROOT.rglob("*") if path.is_file() and "node_modules" not in path.parts
+    ]
+    return [ROOT / name for name in names if is_build_file(name)]
+
+
+@pytest.mark.parametrize(
+    "name, build",
+    [
+        ("Dockerfile", True),
+        ("backend/Dockerfile", True),
+        ("x/dockerfile", True),  # BuildKit falls back to a lowercase dockerfile
+        ("x/DOCKERFILE.dev", True),
+        ("x/Containerfile", True),
+        ("x/app.Dockerfile", True),
+        ("x/app.dockerfile", True),
+        ("x/Dockerfile.prod", True),
+        ("x/notes.md", False),
+        ("x/MyDockerfileHelper.py", False),
+    ],
+)
+def test_a_build_file_is_named_like_one_in_any_letter_case(name, build):
+    assert is_build_file(name) == build, name
+
+
+# The mounts a build may make, by an allowlist: BuildKit expands an ARG in a mount's options and unquotes them (CSV and
+# its word lexer) before it reads the type, so `type=$T` or `type="secret"` is a secret mount to it (the round-3
+# reviews). A mount's options may hold only letters, digits and . _ / = , : @ + -, and must end at a space, a tab or
+# the end of the instruction: anything else (a `$`, a quote, a backtick, a backslash, a control or non-ASCII
+# character) fails, since BuildKit may read it, or where the word ends, differently. So does a mount without exactly
+# one literal type of cache, bind or tmpfs (BuildKit lowercases keys and types, and keeps the last type), or one not
+# given as --mount=<options>.
+MOUNT_TYPES = ("cache", "bind", "tmpfs")
+MOUNT_OPTIONS = re.compile(r"[A-Za-z0-9._/=,:@+-]*")
+
+
+def mount_problems(instruction):
+    """Every `--mount` in an instruction that is not a literal cache, bind or tmpfs mount, with why."""
+    problems = []
+    for match in re.finditer(r"--mount", instruction, re.I):
+        rest = instruction[match.end():]
+        if not rest.startswith("="):
+            problems.append(f"{instruction[match.start():match.start() + 40]!r}: not given as --mount=<options>")
+            continue
+        options = MOUNT_OPTIONS.match(rest, 1).group(0)
+        after = rest[1 + len(options):2 + len(options)]
+        if after not in ("", " ", "\t"):
+            problems.append(f"--mount={options}{after!r}: only letters, digits and . _ / = , : @ + - may be in a mount's options")
+            continue
+        types = [value for key, _, value in (option.partition("=") for option in options.split(",")) if key.strip().lower() == "type"]
+        if len(types) != 1 or types[0].strip().lower() not in MOUNT_TYPES:
+            problems.append(f"{match.group(0)}: not exactly one type, of {', '.join(MOUNT_TYPES)}")
+    return problems
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "FROM x\nRUN --mount=type=secret,id=t cat /run/secrets/t\n",
+        "FROM x\nRUN --mount=type=Secret,id=t cat /run/secrets/t\n",
+        "FROM x\nRUN --MOUNT=TYPE=SECRET,ID=t cat /run/secrets/t\n",
+        "FROM x\nRUN --mount=id=t,type=secret cat /run/secrets/t\n",
+        "FROM x\nRUN --mount=type=SSH git clone x\n",
+        "FROM x\nRUN \\\n  --mount=type=secret,id=t \\\n  cat /run/secrets/t\n",
+        "FROM x\nRUN \\\n  # a comment inside\n  --mount=type=secret,id=t cat\n",
+        "# escape=`\nFROM x\nRUN `\n  --mount=type=secret,id=t cat\n",
+        # The round-3 reviews: BuildKit expands an ARG in a mount's options, and unquotes them, before it reads the type.
+        "FROM x\nARG T=secret\nRUN --mount=type=$T,id=t cat /run/secrets/t\n",
+        "FROM x\nARG T=secret\nRUN --mount=type=${T},id=t cat /run/secrets/t\n",
+        "FROM x\nARG M=type=secret,id=t\nRUN --mount=$M cat /run/secrets/t\n",
+        'FROM x\nRUN --mount=type="secret",id=t cat /run/secrets/t\n',
+        "FROM x\nRUN --mount=type='secret',id=t cat /run/secrets/t\n",
+        "FROM x\nRUN --mount=type=se\\cret,id=t cat /run/secrets/t\n",
+        "FROM x\nRUN --mount=id=t cat /run/secrets/t\n",  # no type: the check does not guess BuildKit's default
+        "FROM x\nRUN --mount=type=cache,type=secret,id=t cat /run/secrets/t\n",
+        "FROM x\nRUN --mount=type=cache,target=/x --mount=type=secret,id=t cat /run/secrets/t\n",
+        "FROM x\nRUN --mount type=secret,id=t cat /run/secrets/t\n",
+    ],
+)
+def test_the_mount_check_refuses_every_mount_but_a_literal_cache_bind_or_tmpfs(text):
+    assert any(mount_problems(instruction) for instruction in dockerfile_instructions(text)), dockerfile_instructions(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # The final bypass review: BuildKit strips the escape character and appends the next line with nothing
+        # inserted, skips empty and comment lines inside an instruction, and its mount parser keeps the last type.
+        "FROM x\nRUN --mount=type=cache,target=/root/.npm,\\\ntype=secret,id=t npm run build\n",
+        "FROM x\nRUN --mount=type=cache,target=/root/.npm,\\\n\ntype=secret,id=t npm run build\n",
+        "FROM x\nRUN --mount=type=cache,target=/root/.npm,\\\n   \t\ntype=secret,id=t npm run build\n",
+        "FROM x\nRUN --mount=type=cache,target=/root/.npm,\\\n  # a comment\ntype=secret,id=t npm run build\n",
+        "FROM x\r\nRUN --mount=type=cache,target=/root/.npm,\\\r\n\r\ntype=secret,id=t npm run build\r\n",
+        "FROM x\nRUN --mount=type=cache,target=/root/.npm,\\  \t\ntype=secret,id=t npm run build\n",
+        "# escape=`\nFROM x\nRUN --mount=type=cache,target=/root/.npm,`\n\ntype=secret,id=t npm run build\n",
+    ],
+)
+def test_the_mount_check_joins_continuation_lines_as_buildkit_does(text):
+    assert any(mount_problems(instruction) for instruction in dockerfile_instructions(text)), dockerfile_instructions(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # BuildKit ends a line only at a newline, and a flag's word only at its own whitespace: these are one line and
+        # one mount option to it, and were two, or a shorter option, to the check.
+        "FROM x\nRUN --mount=type=cache,target=/x\x1c,type=secret,id=t cat\n",
+        "FROM x\nRUN --mount=type=cache,target=/x\x85,type=secret,id=t cat\n",
+        "FROM x\nRUN --mount=type=cache,target=/x\x0b,type=secret,id=t cat\n",
+        "FROM x\nRUN --mount=type=cache,target=/x\xa0,type=secret,id=t cat\n",
+    ],
+)
+def test_the_mount_check_reads_lines_and_options_as_buildkit_does(text):
+    assert any(mount_problems(instruction) for instruction in dockerfile_instructions(text)), dockerfile_instructions(text)
+
+
+def test_a_byte_order_mark_does_not_hide_the_escape_directive():
+    text = chr(0xFEFF) + "# escape=`\nFROM x\nRUN --mount=type=cache,target=/x,`\ntype=secret,id=t cat\n"
+    assert any(mount_problems(instruction) for instruction in dockerfile_instructions(text)), dockerfile_instructions(text)
+
+
+def test_continuation_lines_keep_their_leading_whitespace_as_buildkit_does():
+    # The next line's own spaces end the mount's word, so what follows is the command, not more options.
+    text = "FROM x\nRUN --mount=type=cache,target=/root/.npm \\\n    npm ci\n"
+    assert dockerfile_instructions(text) == ["FROM x", "RUN --mount=type=cache,target=/root/.npm     npm ci"]
+    assert not any(mount_problems(instruction) for instruction in dockerfile_instructions(text))
+
+
+def test_parser_directives_end_at_the_first_line_that_is_not_one():
+    # BuildKit reads directives only at the top, until a line that is not one: after a blank line, or after an
+    # unknown directive, `# escape=` is a comment, and the escape character stays a backslash.
+    for text in ("\n# escape=`\nFROM x\nRUN a \\\n  b\n", "# unknown=1\n# escape=`\nFROM x\nRUN a \\\n  b\n"):
+        assert dockerfile_instructions(text)[-1] == "RUN a   b", text
+    assert dockerfile_instructions("# syntax=x\n# escape=`\nFROM x\nRUN a `\n  b\n")[-1] == "RUN a   b"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "FROM x\nRUN --mount=type=cache,target=/root/.npm npm ci\n",
+        "FROM x\nRUN --mount=type=bind,source=package.json,target=/app/package.json npm ci\n",
+        "FROM x\nRUN --mount=type=tmpfs,target=/tmp make\n",
+        "FROM x\nRUN --MOUNT=TYPE=CACHE,target=/x make\n",
+        "FROM x\nRUN --mount=type=cache,target=/a --mount=type=tmpfs,target=/b make\n",
+        "FROM x\nRUN echo no mounts here\n",
+    ],
+)
+def test_the_mount_check_passes_a_literal_cache_bind_or_tmpfs_mount(text):
+    assert not any(mount_problems(instruction) for instruction in dockerfile_instructions(text))
+
+
+@pytest.mark.parametrize(
+    "mount",
+    [
+        "type=cache,target=/root/$A",
+        "type=cache,target=/root/${A}",
+        'type=cache,target="/root/x"',
+        "type=cache,target='/root/x'",
+        "type=cache,target=/root/`x`",
+        "type=cache,target=/root/x\\y",
+        "type=cache,id=$ID,target=/root/.npm",
+    ],
+)
+def test_the_character_ban_alone_refuses_a_cache_mount_with_a_dollar_quote_backtick_or_backslash(mount):
+    # The correctness delta: every earlier case met the literal-type check first. Each of these has one literal type,
+    # cache, so only the character ban refuses it.
+    problems = mount_problems(f"RUN --mount={mount} npm ci")
+    assert problems != [], mount
+    assert all("only letters, digits" in problem for problem in problems), problems
+
+
+def test_no_build_file_mounts_anything_but_a_literal_cache_bind_or_tmpfs():
+    # The #70 review passed the release's token into the image build with RUN --mount=type=Secret, and its third round
+    # with an ARG and a quoted type.
+    files = build_files()
+    assert {path.relative_to(ROOT).as_posix() for path in files} >= {"backend/Dockerfile", "frontend/Dockerfile"}
+    for path in files:
+        found = [i for i in dockerfile_instructions(path.read_text()) if mount_problems(i)]
+        assert found == [], path
+
+
+DIGEST = "0123456789abcdef" * 4
+
+
+# A `# syntax=` directive picks the image that parses and runs the build, which could mount anything (the round-3
+# review): only docker/dockerfile, pinned by digest. BuildKit's DetectSyntax drops a byte-order mark and a #! line,
+# then reads the directives with `#`, or `//`, as the comment (the correctness delta). Here every line that looks like
+# one, with either comment, in any letter case, trimmed of leading whitespace, is held, wherever it is.
+SYNTAX_LINE = re.compile(r"(?:#|//)[\t\n\f\r ]*syntax[\t\n\f\r ]*=[\t\n\f\r ]*(.*?)[\t\n\f\r ]*", re.I)
+ALLOWED_FRONTEND = re.compile(r"(?:docker\.io/)?docker/dockerfile(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}")
+
+
+def syntax_problems(text):
+    """The syntax lines of a Dockerfile that name anything but docker/dockerfile pinned by digest."""
+    found = []
+    for line in text.removeprefix(chr(0xFEFF)).split("\n"):
+        match = SYNTAX_LINE.fullmatch(line.rstrip("\r").lstrip(GO_SPACE))
+        if match and not ALLOWED_FRONTEND.fullmatch(match.group(1)):
+            found.append(match.group(1))
+    return found
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "# syntax=docker/dockerfile:1",
+        "#syntax=docker/dockerfile:1.7",
+        "# SYNTAX = docker/dockerfile:1",
+        f"# syntax=evil/frontend@sha256:{DIGEST}",
+        f"# syntax=docker/dockerfile-upstream:master@sha256:{DIGEST}",
+        f"# syntax=ghcr.io/docker/dockerfile:1@sha256:{DIGEST}",
+        "# syntax=docker/dockerfile:1@sha256:0123",
+        f"# syntax=docker/dockerfile:1@sha256:{DIGEST.upper()}",
+    ],
+)
+def test_a_syntax_line_names_docker_dockerfile_pinned_by_digest_or_fails(line):
+    # The round-3 review: a frontend image runs inside the build, and could mount anything.
+    assert syntax_problems(f"{line}\nFROM x\nRUN make\n") != [], line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"# syntax=docker/dockerfile:1.7@sha256:{DIGEST}",
+        f"# syntax=docker/dockerfile@sha256:{DIGEST}",
+        f"# syntax=docker.io/docker/dockerfile:1@sha256:{DIGEST}",
+        "# a comment",
+    ],
+)
+def test_a_syntax_line_pinned_by_digest_passes(line):
+    assert syntax_problems(f"{line}\nFROM x\n") == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # The correctness delta: BuildKit's DetectSyntax drops a byte-order mark (and a #! line) before it reads the
+        # directives, so this names a frontend; it also reads `//` as the comment.
+        chr(0xFEFF) + "# syntax=evil/frontend\nFROM x\n",
+        chr(0xFEFF) + "#syntax=docker/dockerfile:1\nFROM x\n",
+        "// syntax=evil/frontend\nFROM x\n",
+        chr(0xFEFF) + "// syntax=evil/frontend\nFROM x\n",
+        "#!/usr/bin/env docker\n# syntax=evil/frontend\nFROM x\n",
+        "   # syntax=evil/frontend\nFROM x\n",  # not read by BuildKit with leading spaces, but refused all the same
+        "# syntax=evil/frontend\r\nFROM x\r\n",
+    ],
+)
+def test_a_syntax_line_is_read_as_buildkit_reads_it(text):
+    assert syntax_problems(text) != [], repr(text[:40])
+
+
+def test_a_syntax_line_after_a_byte_order_mark_or_with_slashes_pinned_by_digest_passes():
+    assert syntax_problems(chr(0xFEFF) + f"# syntax=docker/dockerfile:1.7@sha256:{DIGEST}\nFROM x\n") == []
+    assert syntax_problems(f"// syntax=docker/dockerfile:1.7@sha256:{DIGEST}\nFROM x\n") == []
+
+
+def test_no_build_file_names_a_frontend_but_docker_dockerfile_pinned_by_digest():
+    for path in build_files():
+        assert syntax_problems(path.read_text()) == [], path
+
+
+def test_the_development_lock_pins_what_production_ships():
+    # CI tests with the development lock and the image ships the production lock:
+    # a package pinned differently would be tested at one version and shipped at another.
+    production = locked_versions("requirements.lock")
+    development = locked_versions("requirements-dev.lock")
+    different = {name: (versions, development.get(name)) for name, versions in production.items() if development.get(name) != versions}
+    assert different == {}
+
+
+def test_the_frontend_image_installs_without_install_scripts():
+    # Only fsevents, a macOS file watcher, declares an install script
+    # (frontend/package.json "installScripts"); the build needs none.
+    frontend = read("frontend/Dockerfile")
+    assert "RUN npm ci --ignore-scripts\n" in frontend
+    assert not re.search(r"^RUN npm ci\s*$", frontend, re.M)
 
 
 def test_compose_production_resets_dev_ports_and_forces_production_mode():
@@ -220,8 +729,8 @@ def test_ci_scans_git_history_and_current_tree_with_verified_tool():
     assert "kind: PersistentVolumeClaim" in workflow
     assert "automountServiceAccountToken: false" in workflow
     assert "type: RuntimeDefault" in workflow
-    assert "npm audit" in workflow
-    assert "gh-action-pip-audit" in workflow
+    assert "npm run audit" in workflow
+    assert "pip-audit --strict --disable-pip --require-hashes" in workflow
     assert "ruff check app tests" in workflow
     assert "bandit -q -r app -ll" in workflow
     assert "--cov-fail-under=65" in workflow

@@ -53,12 +53,18 @@ Use Node 26, the current LTS line (see `frontend/.nvmrc`; CI reads the same file
 
 ```bash
 cd frontend
-npm ci
+npm ci --ignore-scripts
 npm run dev      # vite dev server on :5173 (proxied to :5180 in compose)
 npm run build    # tsc -b && vite build
 npm run lint     # eslint .
 npm test         # vitest (happy-dom); CI runs it too
+npm run audit    # known vulnerabilities: any in what ships, high or critical in a tool
 ```
+
+Installs run with install scripts off. Only `fsevents`, a macOS file watcher,
+declares one, and nothing needs it to run; `package.json`'s `installScripts`
+lists it, and a test fails when the lockfile gains another, for a person to
+decide.
 
 ### Dependency locks
 
@@ -75,6 +81,20 @@ uv pip compile --universal --python-version 3.12 --generate-hashes \
 
 Commit the input and both regenerated lock files together. Python installs use
 `--require-hashes`; npm installs use the checked-in package lock through `npm ci`.
+
+CI and the images install the locks, never `requirements*.txt`, so a test
+(`backend/tests/test_release_hygiene.py`) fails when a lock no longer satisfies
+its requirements, or when the development lock pins a shipped package at a
+different version. Dependabot's pip pull requests edit `requirements*.txt` only,
+so they fail that test until someone runs the two commands above on the pull
+request's branch and pushes the locks ([docs/DELIVERY.md](docs/DELIVERY.md),
+"What waits for a person"). `pip-audit` is pinned in `requirements-dev.txt`;
+audit the production lock with:
+
+```bash
+cd backend
+pip-audit --strict --disable-pip --require-hashes -r requirements.lock
+```
 
 ### Database migrations
 
@@ -112,6 +132,7 @@ Before requesting review:
 - **Never bypass repository hooks.** If an installed hook fails, fix the underlying issue.
 - **Keep PRs focused.** Two unrelated changes? Two PRs.
 - **Update docs that the change invalidates.** README, ROADMAP, or the relevant public guide should always match behavior.
+- **Workflows pin every action to a commit** with its full version in a comment (`owner/name@<sha> # vX.Y.Z`), listed in `.github/workflow-pins.json` with a minimum version. `python scripts/workflow_pins.py` checks them offline; CI also checks each tag and GitHub's advisories ([docs/DELIVERY.md](docs/DELIVERY.md), "Action pins"). The release's jobs are pinned whole: a change to one fails CI until a maintainer reviews it and re-pins it (`--print`).
 
 CI will re-run all of the above. A green CI run is required before merge.
 

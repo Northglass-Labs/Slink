@@ -1,17 +1,31 @@
 version: 2
 
-# Grouped updates. Republishing the repo made every dependency look new at
-# once, which opened 30 individual PRs — permanent noise for a single-maintainer
-# project. Grouping collapses each ecosystem into one PR per run: routine
-# patch/minor bumps arrive together and can be reviewed as a batch, while major
-# bumps stay separate because those are the ones that actually need reading.
+# Daily update pull requests, grouped. A version update must be three days
+# old before it is proposed, so a bad or malicious publish has time to be
+# caught and withdrawn; security updates, a repository setting, do not wait.
+#
+# What merges by itself and what waits for a person is in docs/DELIVERY.md,
+# "Dependency updates": CI's merge job merges a passing patch or minor
+# frontend npm update, unless it moves the build toolchain, what that runs, or
+# an indirect package, or is below 1.0. Everything else waits for review.
+#
+# npm's minor and patch updates come in small groups, by what they belong to,
+# at most five of today's dependencies each (a test holds it), and the last
+# group catches anything added later. The merge job reads maintainer changes
+# from a pull request's description and leaves one cut short for review;
+# GitHub cuts at 65,536 characters, which a group of eight updates passed.
 
 updates:
   - package-ecosystem: pip
     directory: /backend
     schedule:
-      interval: weekly
+      interval: daily
+    cooldown:
+      default-days: 3
     open-pull-requests-limit: 5
+    # Dependabot edits requirements*.txt but cannot regenerate the hash locks
+    # CI and the images install, so these pull requests fail CI until someone
+    # regenerates the locks on them (CONTRIBUTING.md, "Dependency locks").
     groups:
       backend-minor-patch:
         patterns: ["*"]
@@ -23,8 +37,12 @@ updates:
   - package-ecosystem: npm
     directory: /frontend
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
+      interval: daily
+    cooldown:
+      default-days: 3
+    # Small groups make more pull requests than one group did: one each may be
+    # open at once (ten groups), with room to spare.
+    open-pull-requests-limit: 15
     ignore:
       # Raise when typescript-eslint's typescript peer cap rises. Its peer range
       # is ">=4.8.4 <6.1.0" (checked 2026-11-28, typescript-eslint 8.74.0), so
@@ -33,28 +51,64 @@ updates:
       - dependency-name: typescript
         versions: [">=6.1.0"]
     groups:
-      frontend-minor-patch:
+      # The build toolchain: the merge job leaves these to the daily run.
+      vite:
+        patterns: ["vite", "@vitejs/*", "tailwindcss", "@tailwindcss/*"]
+        update-types: ["minor", "patch"]
+      vitest:
+        patterns: ["vitest", "@vitest/*", "happy-dom"]
+        update-types: ["minor", "patch"]
+      testing-library:
+        patterns: ["@testing-library/*"]
+        update-types: ["minor", "patch"]
+      lint:
+        patterns: ["eslint", "@eslint/*", "globals"]
+        update-types: ["minor", "patch"]
+      lint-plugins:
+        patterns: ["eslint-plugin-*", "typescript-eslint"]
+        update-types: ["minor", "patch"]
+      typescript:
+        patterns: ["typescript", "@types/*"]
+        update-types: ["minor", "patch"]
+      react:
+        patterns: ["react", "react-dom", "react-router", "react-router-dom"]
+        update-types: ["minor", "patch"]
+      data:
+        patterns: ["@tanstack/*", "axios", "recharts"]
+        update-types: ["minor", "patch"]
+      other:
         patterns: ["*"]
         update-types: ["minor", "patch"]
-      frontend-major:
+      major:
         patterns: ["*"]
         update-types: ["major"]
 
+  # Actions updates change the workflow the merge job itself runs, so they
+  # always wait for review; CI's action-tags job checks each new pin's tag and
+  # advisories for that review.
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: daily
+    cooldown:
+      default-days: 3
     open-pull-requests-limit: 5
     groups:
-      actions:
+      minor-and-patch:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
+      major:
+        patterns: ["*"]
+        update-types: ["major"]
 
   # Dockerfile base images are digest-pinned FROM lines; without this entry the
   # digests never refresh (the old node:20 pin sat unchanged for months).
   - package-ecosystem: docker
     directory: /frontend
     schedule:
-      interval: weekly
+      interval: daily
+    cooldown:
+      default-days: 3
     open-pull-requests-limit: 5
     groups:
       frontend-images:
@@ -69,7 +123,9 @@ updates:
   - package-ecosystem: docker
     directory: /backend
     schedule:
-      interval: weekly
+      interval: daily
+    cooldown:
+      default-days: 3
     open-pull-requests-limit: 5
     groups:
       backend-images:
@@ -85,7 +141,9 @@ updates:
   - package-ecosystem: docker-compose
     directory: /
     schedule:
-      interval: weekly
+      interval: daily
+    cooldown:
+      default-days: 3
     open-pull-requests-limit: 5
     groups:
       images:

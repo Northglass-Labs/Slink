@@ -1,0 +1,103 @@
+name: Audit
+
+# Once a day, and on demand, the strict checks for known vulnerabilities in
+# everything Slink ships: any advisory in the frontend's npm packages fails
+# (scripts/audit.mjs --strict, with its dated accept-list), so does any in
+# either Python lock, and so does a fixable critical or high one in either
+# production image, judged as the release workflow judges it before it
+# publishes. Pull requests audit the npm packages and the production Python
+# lock; the images are audited here and at release, as their new advisories
+# come with no pull request (docs/DELIVERY.md, "Audits"). GitHub emails a
+# failed scheduled run to whoever last changed the cron line.
+
+on:
+  schedule:
+    # 11:41 UTC, early morning in New York; off the hour, when GitHub's
+    # scheduler is least busy.
+    - cron: "41 11 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  npm:
+    name: Frontend npm packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - working-directory: frontend
+        run: npm ci --ignore-scripts
+      - working-directory: frontend
+        run: npm run audit -- --strict
+
+  python:
+    name: Python locks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-dev.lock
+      # pip-audit is the development lock's, at an exact version.
+      - working-directory: backend
+        run: pip install --require-hashes -r requirements-dev.lock
+      - working-directory: backend
+        run: pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.lock
+      - working-directory: backend
+        run: pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r requirements-dev.lock
+
+  images:
+    name: Production image (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: api
+            context: backend
+            dockerfile: backend/Dockerfile
+          - name: frontend
+            context: frontend
+            dockerfile: frontend/Dockerfile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the image a release would publish
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          target: production
+          platforms: linux/amd64
+          load: true
+          tags: slink-scan:${{ matrix.name }}
+      # The same scan, with the same settings, as release.yml's before it
+      # publishes (a test holds the two together).
+      - name: Scan it
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: slink-scan:${{ matrix.name }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH

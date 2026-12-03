@@ -6,3 +6,4 @@ pytest-httpx==0.36.2
 pytest-cov==7.1.0
 ruff==0.17.6
 bandit==1.9.4
+pip-audit==2.10.1         # pinned here so CI audits with a known version, not whatever an action installs that day

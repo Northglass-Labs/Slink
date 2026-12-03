@@ -1,0 +1,67 @@
+{
+  "actions": [
+    {
+      "action": "actions/attest-build-provenance",
+      "minimum": "v4.2.2"
+    },
+    {
+      "action": "actions/checkout",
+      "minimum": "v7.0.1"
+    },
+    {
+      "action": "actions/setup-node",
+      "minimum": "v7.1.0"
+    },
+    {
+      "action": "actions/setup-python",
+      "minimum": "v7.1.0"
+    },
+    {
+      "action": "aquasecurity/trivy-action",
+      "minimum": "v0.36.0"
+    },
+    {
+      "action": "dependabot/fetch-metadata",
+      "minimum": "v3.1.0"
+    },
+    {
+      "action": "docker/build-push-action",
+      "minimum": "v7.4.0"
+    },
+    {
+      "action": "docker/login-action",
+      "minimum": "v4.8.0"
+    },
+    {
+      "action": "docker/setup-buildx-action",
+      "minimum": "v4.4.1"
+    },
+    {
+      "action": "softprops/action-gh-release",
+      "minimum": "v3.0.4"
+    }
+  ],
+  "acceptedAdvisories": [],
+  "jobs": [
+    {
+      "job": "ci.yml action-tags",
+      "digest": "30dd976c70d429546981190e76deb27872ec726ed3d7a599ad9ed8c79bdef3a7"
+    },
+    {
+      "job": "ci.yml merge-dependabot",
+      "digest": "83ae36c360276987ff5a93d6ea8c7034c7e287d39d1d89ef699658da2c820c31"
+    },
+    {
+      "job": "release.yml build-and-publish",
+      "digest": "88363a67ff041da7e15b6a4e120940da23470afd6fe3a2698e10b1ca54094f15"
+    },
+    {
+      "job": "release.yml github-release",
+      "digest": "b670bcf638be9682d40fa28712ef692b39c30d6e80f23c04d07a19fe0ad90195"
+    },
+    {
+      "job": "release.yml verify-source",
+      "digest": "9f3301220d833dbffa437906d7a6dcf1d0f4f868ff9fe291f8f29da8073f6ab4"
+    }
+  ]
+}

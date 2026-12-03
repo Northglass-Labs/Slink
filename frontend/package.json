@@ -11,8 +11,12 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "audit": "node scripts/audit.mjs"
   },
+  "installScripts": [
+    "fsevents"
+  ],
   "dependencies": {
     "@tanstack/react-query": "^5.107.1",
     "axios": "^1.21.1",

@@ -1,0 +1,86 @@
+# Slink: instructions for agents and contributors
+
+Slink is a self-hosted threat-intelligence watchtower: a FastAPI backend
+(Python 3.12, PostgreSQL), a React and Vite frontend, container images
+published to GHCR when a version is tagged, and Compose, Kustomize and Helm
+manifests for self-hosters. The maintainers do not run a hosted copy; nothing
+deploys when a pull request merges.
+
+This file is the instruction source for every coding agent and the short
+version for people. `CLAUDE.md` only imports it. Both are public, like the
+rest of the repository.
+
+## Read first
+
+- [`README.md`](README.md): what Slink does and how to run it.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md): the development loop, dependency locks,
+  migrations, and the pull-request checklist.
+- [`docs/DELIVERY.md`](docs/DELIVERY.md): the checks on every pull request,
+  dependency updates and what merges by itself, the audits, action pins, and
+  releases.
+- [`.claude/context/progress.md`](.claude/context/progress.md): the active
+  objective, decisions and next step. Keep it current while you work.
+- [`docs/adr/`](docs/adr/): the decisions behind the above.
+- [`SECURITY.md`](SECURITY.md): deployment assumptions and how to report a
+  vulnerability.
+
+## Layout
+
+| Path | What it holds |
+|---|---|
+| `backend/` | FastAPI app (`app/`), Alembic migrations, tests, `requirements*.txt` and their hash locks |
+| `frontend/` | React app (`src/`), its tests, and `scripts/` for the npm audit and install-script checks |
+| `deploy/` | Kustomize and Helm manifests |
+| `scripts/` | Backup and restore, and `workflow_pins.py` (the action pins check) |
+| `.github/` | CI, the daily audit, the release, Dependabot, and `workflow-pins.json` |
+
+## Commands
+
+```bash
+# Backend (needs a PostgreSQL test database; see CONTRIBUTING.md)
+cd backend
+pip install --require-hashes -r requirements-dev.lock
+pytest -q --cov=app --cov-fail-under=65
+ruff check app tests
+bandit -q -r app -ll
+pip-audit --strict --disable-pip --require-hashes -r requirements.lock
+
+# Frontend
+cd frontend
+npm ci --ignore-scripts
+npm run build && npm run lint && npm test && npm run audit
+
+# Action pins, offline (CI also checks each tag and GitHub's advisories)
+python scripts/workflow_pins.py
+```
+
+## Rules
+
+- **Tests first.** A behavior change or a bug fix starts with a failing test.
+- **Conventional Commits** (`feat:`, `fix:`, `chore:`, `docs:`, `test:`), one
+  logical change per commit. Never bypass a repository hook.
+- **This repository is public.** No secrets, and no local file paths, personal
+  mail addresses, machine names or private network addresses in code, docs,
+  commit messages or pull request text. The project's contact is
+  `hello@northglass.io`. A test checks every tracked Markdown file for local
+  paths, private network addresses and names, and mail addresses.
+- **Python dependencies:** edit `requirements*.txt` and regenerate both hash
+  locks in the same commit (CONTRIBUTING.md, "Dependency locks"). CI fails
+  when a lock does not satisfy its requirements.
+- **npm dependencies:** install with `npm ci --ignore-scripts`. A new package
+  that declares an install script fails a test until a person decides.
+- **Workflows:** pin every action to a commit with its full version in a
+  comment, list it in `.github/workflow-pins.json` with a minimum version, and
+  grant each job the least the token needs. A job whose token can write or
+  that can see a secret (the merge job and the release's) is pinned whole by
+  its digest: change one only with the maintainers' review, then re-pin from
+  `python scripts/workflow_pins.py --print`. An image build names a
+  directory of this repository as its `context`, never the Git context. The
+  merge job's guards are held by `backend/tests/test_workflows.py`; loosening
+  one is a reviewed decision with an ADR, never a test edit to make CI pass.
+- **Accepting an advisory** (the npm accept-list, or an action advisory) is the
+  maintainers' security decision, dated and with a reason.
+- **Releases** are a maintainer's version tag on reviewed `main`
+  (docs/DELIVERY.md, "Releases"). Agents do not tag.
+- **Docs follow behavior.** A change that makes a doc wrong fixes the doc in
+  the same pull request.
