@@ -150,3 +150,19 @@ test("counts every name an entry goes by, the one the lockfile records and its f
     'node_modules/helper (@evil/sh, helper) installs "sh", which shadows sh',
   ]);
 });
+
+test("refuses any npm-shrinkwrap.json Git tracks, which npm ci would install from in place of the lockfile it reads", () => {
+  // The bypass review's last round: npm ci installs from an npm-shrinkwrap.json when one is present, and this check
+  // reads only package-lock.json, so a shrinkwrap could carry a shim past it. macOS finds one in any letter case.
+  const repository = mkdtempSync(join(tmpdir(), "commands-"));
+  const git = (...args) => execFileSync("git", ["-C", repository, ...args], { encoding: "utf8" });
+  git("init", "-q");
+  mkdirSync(join(repository, "tools"));
+  writeFileSync(join(repository, "owners.json"), JSON.stringify({ commands: {} }));
+  for (const file of ["package-lock.json", "NPM-Shrinkwrap.json", "tools/npm-shrinkwrap.json"]) {
+    writeFileSync(join(repository, file), JSON.stringify(lock({})));
+  }
+  git("add", "owners.json", "package-lock.json", "NPM-Shrinkwrap.json", "tools/npm-shrinkwrap.json");
+  const why = "npm ci installs from an npm-shrinkwrap.json in place of package-lock.json, which is all this check reads";
+  assert.deepEqual(checkRepository(repository, "owners.json"), [`NPM-Shrinkwrap.json: ${why}`, `tools/npm-shrinkwrap.json: ${why}`]);
+});
