@@ -431,7 +431,11 @@ another folder passes once that folder is listed too. CI runs the check with
 `node` as its own step (`node scripts/commands.mjs` in `frontend/`), right
 after `npm ci --ignore-scripts` and before any npm or npx step: npm starts
 every script through `sh` on a `PATH` with `node_modules/.bin` first, so a
-package installing `sh` could blank a check that ran under npm. A change to
+package installing `sh` could blank a check that ran under npm. A test pins that step exactly,
+the very next after the install, so nothing can skip it, change how it runs or
+run between the two. A tracked `npm-shrinkwrap.json`, in any letter case,
+fails too: `npm ci` would install from it in place of `package-lock.json`,
+which is all the check reads. A change to
 the owners file is a reviewed decision; the merge job never merges it, and it
 holds any update that adds or changes a command a package installs.
 

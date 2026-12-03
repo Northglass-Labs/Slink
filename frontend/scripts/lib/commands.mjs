@@ -112,12 +112,18 @@ export function shadowingCommands(lock, owners) {
  */
 export function checkRepository(root, ownersFile) {
   const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8" }).split("\0");
+  // npm ci installs from an npm-shrinkwrap.json in place of package-lock.json when one is present, and macOS finds one
+  // in any letter case, so any is refused: this reads only package-lock.json.
+  const shrinkwraps = tracked.filter((file) => posix.basename(file).toLowerCase() === "npm-shrinkwrap.json");
   const lockfiles = tracked.filter((file) => file === "package-lock.json" || file.endsWith("/package-lock.json"));
   if (lockfiles.length === 0) {
     throw new Error("Git tracks no package-lock.json here.");
   }
   const owners = JSON.parse(readFileSync(join(root, ownersFile), "utf8")).commands;
-  return lockfiles.flatMap((file) =>
-    shadowingCommands(JSON.parse(readFileSync(join(root, file), "utf8")), owners).map((problem) => `${file}: ${problem}`),
-  );
+  return [
+    ...shrinkwraps.map((file) => `${file}: npm ci installs from an npm-shrinkwrap.json in place of package-lock.json, which is all this check reads`),
+    ...lockfiles.flatMap((file) =>
+      shadowingCommands(JSON.parse(readFileSync(join(root, file), "utf8")), owners).map((problem) => `${file}: ${problem}`),
+    ),
+  ];
 }
