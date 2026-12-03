@@ -1,0 +1,10 @@
+{
+  "$comment": "The commands the frontend's toolchain runs, each with the packages that may install it (scripts/lib/commands.mjs, docs/DELIVERY.md, \"Commands packages install\"). A lockfile entry installing one of these from any other package, or installing node, a package manager, a shell, env, git or Python at all, fails CI. A change here is a reviewed decision: the merge job never merges this file.",
+  "commands": {
+    "eslint": ["eslint"],
+    "rolldown": ["rolldown"],
+    "tsc": ["typescript"],
+    "vite": ["vite"],
+    "vitest": ["vitest"]
+  }
+}

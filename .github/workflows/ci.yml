@@ -113,6 +113,13 @@ jobs:
       - name: Install dependencies
         working-directory: frontend
         run: npm ci --ignore-scripts
+      # Before npm runs anything: npm starts every script through `sh` on a
+      # PATH with node_modules/.bin first, so a package installing `sh` could
+      # blank this check under npm (docs/DELIVERY.md, "Commands packages
+      # install").
+      - name: Check the commands packages install
+        working-directory: frontend
+        run: node scripts/commands.mjs
       - name: Build
         working-directory: frontend
         run: npm run build
@@ -225,8 +232,6 @@ jobs:
           target: production
           push: false
 
-  # Its id is not `secrets`: the pins check reads any value naming secrets as a
-  # job that can see one, and the merge job's needs would name it.
   # The local stack's database as `docker compose up` starts it: its image,
   # its data mount and its healthcheck, from docker-compose.yml. #63 moved it
   # to an image that refuses that mount, and nothing noticed for a week.
@@ -251,6 +256,8 @@ jobs:
         if: always()
         run: docker compose logs db
 
+  # Its id is not `secrets`: the pins check reads any value naming secrets as a
+  # job that can see one, and the merge job's needs would name it.
   secret-scan:
     name: Secret scan (Git history and current tree)
     runs-on: ubuntu-latest
@@ -454,7 +461,12 @@ jobs:
       #   each with why: none yet);
       # - an indirect update: anything that moved outside the trees of the
       #   frontend's own dependencies that moved (package.json's), whatever
-      #   its name.
+      #   its name;
+      # - a package whose `bin` the update adds or changes, at any depth: npm
+      #   links each command into node_modules/.bin, first on PATH for every
+      #   npm script, so one named like node would run in its place in the
+      #   build, with no install script. A person reads what it installs (CI's
+      #   command check names the dangerous ones).
       # A type package (@types/*) is never held: no code of it runs. Only the
       # frontend lockfile is read, so the merge may change no file but
       # frontend/package.json and frontend/package-lock.json (GitHub's
@@ -518,7 +530,10 @@ jobs:
             | (($before | roots | closure($before)) + ($after | roots | closure($after))) as $runs
             | [($before | direct), ($after | direct) | .[] | "node_modules/\(.)" | select(IN($moved[]))] as $updated
             | (($updated | closure($before)) + ($updated | closure($after))) as $explained
-            | $outside + [$moved[]
+            | [($before + $after) | keys[] | select(. != "")
+               | select(($after[.] // {}).bin != null and (($before[.] // {}).bin != ($after[.] // {}).bin))
+               | "\(named | shown) (a new or changed command)"] as $commands
+            | $outside + $commands + [$moved[]
                | named as $package
                | ($package | shown) as $name
                | if test("(^|/)node_modules/(typescript|vite|@vitejs/[^/]+|tailwindcss|@tailwindcss/[^/]+|esbuild|@esbuild/[^/]+|rolldown|@rolldown/[^/]+|rollup|@rollup/[^/]+)$") then $name
@@ -737,8 +752,8 @@ jobs:
           # check, or else the backend's Python one.
           if [ "$TOOLCHAIN_STEP" != "skipped" ]; then
             hold_step="$TOOLCHAIN_STEP"; hold="$TOOLCHAIN"
-            holds="the build toolchain, what it runs, or an indirect update"
-            unread="Whether it moves the build toolchain, what that runs, or an indirect dependency"
+            holds="the build toolchain, what it runs, a new or changed command, or an indirect update"
+            unread="Whether it moves the build toolchain, what that runs, a new or changed command, or an indirect dependency"
           else
             hold_step="$PYTHON_STEP"; hold="$PYTHON"
             holds="an indirect Python update, or a file outside the requirement files"

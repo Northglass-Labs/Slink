@@ -45,7 +45,7 @@
     },
     {
       "job": "ci.yml merge-dependabot",
-      "digest": "1e4c575817da5db434b9a51d74196b01dc3b84e2458af17355516ac0de26e3d9"
+      "digest": "b9bc989be6b9fe6583e98c42e7d6ef49b64cb095cc770d40f5682bc496d14364"
     },
     {
       "job": "release.yml build-and-publish",
