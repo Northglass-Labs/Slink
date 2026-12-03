@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import textwrap
 
 import pytest
 
@@ -734,6 +735,139 @@ def test_ci_scans_git_history_and_current_tree_with_verified_tool():
     assert "ruff check app tests" in workflow
     assert "bandit -q -r app -ll" in workflow
     assert "--cov-fail-under=65" in workflow
+
+
+# git's own empty tree: as GIT_ATTR_SOURCE, no .gitattributes applies.
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+# The finding the history below brings, for the fake gitleaks to look for.
+FINDING = "finding-marker-0123"
+
+
+def history_scan_step():
+    """The CI step that scans the Git history: its env (a quoted YAML value without its quotes) and its script."""
+    workflow = read(".github/workflows/ci.yml")
+    start = workflow.index("      - name: Scan complete Git history")
+    end = workflow.index("\n      - ", start + 1)
+    step = workflow[start:end] + "\n"
+    env = {}
+    block = re.search(r"^        env:\n((?:          .*\n)+)", step, flags=re.MULTILINE)
+    for name, value in re.findall(r"^          ([A-Z][A-Z0-9_]*): *(.*)$", block.group(1) if block else "", flags=re.MULTILINE):
+        quoted = len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'"
+        env[name] = value[1:-1] if quoted else value
+    run = re.search(r"^        run: \|\n((?:          .*\n|\n)+)", step, flags=re.MULTILINE)
+    script = textwrap.dedent(run.group(1)) if run else re.search(r"^        run: (.*)$", step, flags=re.MULTILINE).group(1)
+    return env, script
+
+
+def history_with_finding(root):
+    """A repository whose second commit brings the finding in backend/app/leak.py; main points at it.
+    Made with git's plumbing, so no commit hook runs."""
+    root.mkdir()
+    env = {**os.environ, "GIT_AUTHOR_NAME": "Slink tests", "GIT_AUTHOR_EMAIL": "tests@example.com",
+           "GIT_COMMITTER_NAME": "Slink tests", "GIT_COMMITTER_EMAIL": "tests@example.com"}
+
+    def git(*args, stdin=None):
+        return subprocess.run(["git", *args], cwd=root, input=stdin, env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    git("init", "-q")
+    readme = git("hash-object", "-w", "--stdin", stdin="base\n")
+    leak = git("hash-object", "-w", "--stdin", stdin=f'TOKEN = "{FINDING}"\n')
+    base = git("commit-tree", git("mktree", stdin=f"100644 blob {readme}\tREADME.md\n"), "-m", "clean base")
+    app = git("mktree", stdin=f"100644 blob {leak}\tleak.py\n")
+    backend = git("mktree", stdin=f"040000 tree {app}\tapp\n")
+    tree = git("mktree", stdin=f"100644 blob {readme}\tREADME.md\n040000 tree {backend}\tbackend\n")
+    git("update-ref", "refs/heads/main", git("commit-tree", tree, "-p", base, "-m", "a finding"))
+    return root
+
+
+def place_attributes(repo, home, place, pattern):
+    """Puts `pattern` where git reads attributes: the checkout (root or nested), .git/info/attributes, the global
+    file git reads by default, or a file the global config names. `home` is the HOME git runs with."""
+    for path in (repo / ".gitattributes", repo / "backend/app/.gitattributes", repo / ".git/info/attributes"):
+        path.unlink(missing_ok=True)
+    shutil.rmtree(home, ignore_errors=True)
+    (home / ".config/git").mkdir(parents=True)
+    targets = {"checkout": repo / ".gitattributes", "nested": repo / "backend/app/.gitattributes",
+               "info": repo / ".git/info/attributes", "global": home / ".config/git/attributes",
+               "configured": home / "attributes"}
+    if place is None:
+        return
+    targets[place].parent.mkdir(parents=True, exist_ok=True)
+    targets[place].write_text(pattern + "\n")
+    if place == "configured":
+        (home / ".gitconfig").write_text(f"[core]\n\tattributesFile = {targets[place]}\n")
+
+
+def run_history_scan(repo, place=None, pattern=None, path_prefix=None):
+    """Runs the step's script in `repo`, as the runner does (bash -e, the step's env), with the attributes placed.
+    The step runs the binary the install put at /tmp/gitleaks; here a fake takes its place, which reads the
+    history as gitleaks 8 does (git log -p -U0 --full-history --all) and notes whether the finding shows."""
+    env_values, script = history_scan_step()
+    work = repo.parent
+    home = work / "home"
+    place_attributes(repo, home, place, pattern)
+    fake = work / "gitleaks"
+    fake.write_text(
+        "#!/bin/bash\n"
+        f'touch "{work}/ran"\n'
+        f'git -C . log -p -U0 --full-history --all > "{work}/log"\n'
+        f'grep -q -F -- "{FINDING}" "{work}/log" && {{ touch "{work}/found"; exit 1; }}\n'
+        "exit 0\n"
+    )
+    fake.chmod(0o755)
+    for note in ("ran", "found"):
+        (work / note).unlink(missing_ok=True)
+    path = os.environ.get("PATH", "")
+    env = {"PATH": f"{path_prefix}:{path}" if path_prefix else path, "HOME": str(home),
+           "XDG_CONFIG_HOME": str(home / ".config"), **env_values}
+    result = subprocess.run(["bash", "-e", "-c", script.replace("/tmp/gitleaks", str(fake))], cwd=repo, env=env,
+                            capture_output=True, text=True)
+    return result, (work / "ran").exists(), (work / "found").exists()
+
+
+def shown_without_the_step(repo, place, pattern):
+    """The control: whether a plain git log -p, under those attributes, shows the finding."""
+    home = repo.parent / "home"
+    place_attributes(repo, home, place, pattern)
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")}
+    log = subprocess.run(["git", "log", "-p", "-U0", "--full-history", "--all"], cwd=repo, env=env,
+                         capture_output=True, text=True, check=True)
+    return FINDING in log.stdout
+
+
+def test_history_scan_reads_every_diff_with_no_attributes_from_any_place(tmp_path):
+    # gitleaks reads the history through git log -p, and git applies attributes to what it prints: a -diff or
+    # binary line, in a pull request's own checkout or in a place a runner keeps, makes a file's diff "Binary
+    # files differ", and the finding goes unscanned.
+    repo = history_with_finding(tmp_path / "repo")
+    result, ran, found = run_history_scan(repo)
+    assert (result.returncode, ran, found) == (1, True, True), result.stdout + result.stderr
+    cases = [("checkout", "*.py -diff"), ("checkout", "backend/** binary"), ("nested", "* -diff"),
+             ("info", "backend/** -diff"), ("global", "backend/** -diff"), ("configured", "backend/app/*.py binary")]
+    for place, pattern in cases:
+        assert not shown_without_the_step(repo, place, pattern), f"the control, {place}: {pattern}"
+        result, ran, found = run_history_scan(repo, place, pattern)
+        assert found, f"{place}: {pattern}: {result.stdout}{result.stderr}"
+    env, _ = history_scan_step()
+    assert env["GIT_ATTR_SOURCE"] == EMPTY_TREE
+    # The system-wide file takes root to write, so it cannot be placed here: the step tells git not to read it.
+    assert env["GIT_ATTR_NOSYSTEM"] == "1"
+    assert (env["GIT_CONFIG_COUNT"], env["GIT_CONFIG_KEY_0"], env["GIT_CONFIG_VALUE_0"]) == (
+        "1", "core.attributesFile", "/dev/null")
+
+
+def test_history_scan_stops_where_git_ignores_the_attribute_source(tmp_path):
+    # git before 2.41 ignores GIT_ATTR_SOURCE: the step must then stop, never scan with the checkout's attributes.
+    older = tmp_path / "older"
+    older.mkdir()
+    (older / "git").write_text(f'#!/bin/bash\nunset GIT_ATTR_SOURCE\nexec "{shutil.which("git")}" "$@"\n')
+    (older / "git").chmod(0o755)
+    repo = history_with_finding(tmp_path / "repo")
+    result, ran, _ = run_history_scan(repo, path_prefix=older)
+    assert result.returncode != 0
+    assert not ran
+    assert "GIT_ATTR_SOURCE" in result.stdout + result.stderr
 
 
 def test_release_requires_reviewed_main_and_emits_provenance_and_sbom():
