@@ -805,6 +805,73 @@ def test_fails_and_merges_nothing_when_a_python_lock_or_the_tested_merge_cannot_
     assert python_check(extra={COMMIT: None}).startswith("failed")
 
 
+
+@requires_jq
+@pytest.mark.parametrize("separator", ["\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_fails_on_a_line_break_jq_does_not_split_on_but_pips_reader_does(python_check, separator):
+    # The #79 review: jq splits the lock on newlines alone, while pip reads it with splitlines(), which also breaks
+    # on these. "idna==3.11<sep>evil==1.0" is one pin to this check and two requirements to pip.
+    shipped, development = python_locks()
+    for line in ("idna==3.11 \\", "    # via pydantic"):
+        assert line in shipped
+        hidden = shipped.replace(line, line.replace(" \\", "") + separator + "evil==1.0" + (" \\" if line.endswith("\\") else ""), 1)
+        assert python_check.between((shipped, development), (hidden, development)).startswith("failed"), (repr(separator), line)
+
+
+@requires_jq
+def test_fails_on_an_index_option_at_the_top_of_a_lock(python_check):
+    shipped, development = python_locks()
+    for option in ("--index-url https://example.test/simple", "--extra-index-url https://example.test/simple", "-i https://example.test/simple"):
+        assert python_check.between((shipped, development), (option + "\n" + shipped, development)).startswith("failed"), option
+
+
+@requires_jq
+def test_reads_pin_and_note_names_as_pip_normalises_them(python_check):
+    # A pin renamed in its letter case or separators alone has not moved, and a note naming its requirer in any case
+    # or with other separators still puts it in that requirer's tree.
+    renamed = {**SHIPPED, "pydantic-core": pin("2.41.5", "pydantic")}
+    del renamed["pydantic-core"]
+    renamed["Pydantic_Core"] = pin("2.41.5", "Pydantic")
+    assert python_check(renamed) == "held=\n"
+    capitalised = {**SHIPPED, "fastapi": pin("0.165.1", "-r requirements.in"), "pydantic": pin("2.12.6", "FastAPI", "Pydantic.Settings")}
+    assert python_check(capitalised) == "held=\n"
+
+
+@requires_jq
+def test_keeps_a_notes_continuation_to_its_own_pin(python_check):
+    shipped, development = python_locks()
+    # A continuation line with no "# via" above it in the same pin's note is no note at all.
+    stray = shipped.replace("    # via pydantic\n", "    # via pydantic\n    #   httpx\n", 1)
+    assert stray != shipped
+    assert python_check.between((shipped, development), (stray, development)).startswith("failed")
+    # A multi-line note ends at the next pin: its names are not carried to it.
+    tree = {**SHIPPED, "starlette": pin("1.10.1", "-r requirements.in", "fastapi")}
+    assert python_check(tree) == "held=\n"
+
+
+@requires_jq
+def test_counts_a_dependency_declared_on_only_one_side_as_declared(python_check):
+    # Added to requirements.in (declared after, not before), or taken out of it (declared before, not after): either
+    # way the .in files declared it, so its own move is not an indirect one.
+    shipped, development = python_locks()
+    added = {**SHIPPED, "idna": pin("3.12", "-r requirements.in", "anyio", "httpx")}
+    assert python_check(added) == "held=\n"
+    declared_before = {**SHIPPED, "idna": pin("3.11", "-r requirements.in", "anyio", "httpx")}
+    dropped = {**SHIPPED, "idna": pin("3.12", "anyio", "httpx")}
+    assert python_check.between(python_locks(declared_before), python_locks(dropped)) == "held=\n"
+
+
+@requires_jq
+def test_a_reordered_hash_list_is_no_move(python_check):
+    shipped, development = python_locks()
+    lines = shipped.splitlines(keepends=True)
+    start = next(index for index, line in enumerate(lines) if line.startswith("idna=="))
+    hashes = [lines[start + 1].replace(" \\", "").rstrip("\n"), lines[start + 2].rstrip("\n")]
+    reordered = lines[: start + 1] + [hashes[1] + " \\\n", hashes[0] + "\n"] + lines[start + 3 :]
+    assert "".join(reordered) != shipped
+    assert python_check.between((shipped, development), ("".join(reordered), development)) == "held=\n"
+
+
 @requires_jq
 def test_reads_this_repositorys_own_python_locks(python_check):
     real = ((ROOT / "backend" / "requirements.txt").read_text(), (ROOT / "backend" / "requirements-dev.txt").read_text())
