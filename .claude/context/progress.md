@@ -209,11 +209,10 @@ by the same digests; Dependabot closes them once main has them.
 
 ## Next
 
-- Review, then merge pull request #70 (a maintainer's call).
-- After it merges: comment `@dependabot rebase` on the open Dependabot pull
-  requests so they run the new CI; Dependabot may also replace the frontend
-  group with the new smaller groups.
-- Refresh the base images (review Dependabot's base updates).
-- Decide whether to move Python to a layout Dependabot can compile.
+- #70 merged. Review, then merge #77, the base images (a maintainer's call);
+  Dependabot then closes #66 and #71, whose digests it carries. The Audit
+  workflow, run on its branch, passed with both images scanned.
+- Move Python to a layout Dependabot can compile (pip-compile), so Python
+  updates merge themselves: the next pull request.
 - Stale branches from merged or closed pull requests remain on GitHub; the
   maintainers decide whether to delete them.
