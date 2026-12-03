@@ -835,9 +835,6 @@ def test_the_release_publishes_the_digest_it_scanned_on_both_platforms_from_one_
     [registry] = job["services"].values()
     assert re.fullmatch(r"registry:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}", registry["image"])
     assert registry["ports"] == ["5000:5000"]
-    [qemu] = [candidate for candidate in steps if uses(candidate, "docker/setup-qemu-action")]
-    assert re.fullmatch(r"docker\.io/tonistiigi/binfmt:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}", qemu["with"]["image"])
-    assert (qemu["with"]["platforms"], qemu["with"]["cache-image"]) == ("arm64", "false")
     [buildx] = [candidate for candidate in steps if uses(candidate, "docker/setup-buildx-action")]
     assert buildx["with"] == {"driver-opts": "network=host"}  # so the builder reaches the job's registry
     # One build, so no second one, unscanned, can be what is pushed.
@@ -871,7 +868,7 @@ def test_the_release_publishes_the_digest_it_scanned_on_both_platforms_from_one_
         "DIGEST": "${{ steps.build.outputs.digest }}",
     }
     assert attest["with"]["subject-digest"] == "${{ steps.build.outputs.digest }}"
-    # Nothing restored from, or saved to, the Actions cache: not the build, the binfmt image or Trivy's database.
+    # Nothing restored from, or saved to, the Actions cache: not the build or Trivy's database.
     for candidate in steps:
         assert not {"cache-from", "cache-to", "cache-binary"} & set(candidate.get("with") or {}), candidate.get("name")
 
