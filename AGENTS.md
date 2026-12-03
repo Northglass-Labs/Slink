@@ -37,12 +37,15 @@ rest of the repository.
 ## Commands
 
 ```bash
+# Each block starts from the repository root.
+
 # Backend (needs a PostgreSQL test database; see CONTRIBUTING.md)
 cd backend
 pip install --require-hashes --only-binary :all: -r requirements-dev.txt
 pytest -q --cov=app --cov-fail-under=65
 ruff check app tests
 bandit -q -r app -ll
+cd ..
 
 # The auditor: its own lock, in an environment of its own (docs/DELIVERY.md, "Audits")
 python -m venv .venv/audit
@@ -53,6 +56,7 @@ python -m venv .venv/audit
 cd frontend
 npm ci --ignore-scripts
 npm run build && npm run lint && npm test && npm run audit
+cd ..
 
 # Action pins, offline (CI also checks each tag and GitHub's advisories)
 python scripts/workflow_pins.py

@@ -99,7 +99,8 @@ itself"). The action pins check has a lock of its own, `scripts/requirements.txt
 the auditor: `scripts/requirements-audit.txt`, from
 `scripts/requirements-audit.in` (pip-audit). CI and the daily audit run
 pip-audit in an environment of its own, before anything else is installed, and
-the merge job merges neither lock. Audit the production lock the same way:
+the merge job merges neither lock. Audit the production lock the same way,
+from the repository root:
 
 ```bash
 python -m venv .venv/audit
