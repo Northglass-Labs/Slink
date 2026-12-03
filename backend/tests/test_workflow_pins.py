@@ -121,6 +121,15 @@ def test_refuses_a_lone_carriage_return_and_a_late_byte_order_mark(wp):
     assert not wp.read_workflow("ci.yml", "on: push\r\njobs:\r\n  a:\r\n    runs-on: x\r\n    steps: []\r\n").problems
 
 
+@pytest.mark.parametrize("value", ["", " [a, b]", " {x: y}"])
+def test_refuses_a_uses_that_is_not_text(wp, value):
+    # Nothing the checker cannot read passes it: an empty, listed or mapped `uses` is refused, never skipped.
+    text = f"on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - uses:{value}\n"
+    workflow = wp.read_workflow("ci.yml", text)
+    assert any("a uses that is not text" in problem for problem in workflow.problems), workflow.problems
+    assert any("a uses that is not text" in problem for problem in wp.workflow_problems([workflow], pins(wp)))
+
+
 def test_refuses_a_workflow_with_no_jobs(wp):
     assert any("no jobs" in problem for problem in wp.read_workflow("ci.yml", "on: push\n").problems)
 

@@ -184,8 +184,11 @@ class _Reader:
                 if key in mapping:
                     self.problems.append(f"it has the key {key} twice in one mapping")
                 mapping[key] = value
-                if key == "uses" and isinstance(value_event, yaml.ScalarEvent):
-                    self.uses.append(Uses(value=value, comment=self.comment_after(value_event)))
+                if key == "uses":
+                    if isinstance(value_event, yaml.ScalarEvent) and isinstance(value, str):
+                        self.uses.append(Uses(value=value, comment=self.comment_after(value_event)))
+                    else:
+                        self.problems.append("it has a uses that is not text")
             self.take()
             return mapping
         self.problems.append(f"it holds a YAML event this reader does not know ({type(event).__name__})")
