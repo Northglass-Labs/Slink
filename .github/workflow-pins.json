@@ -49,7 +49,7 @@
     },
     {
       "job": "release.yml build-and-publish",
-      "digest": "a4ce9ad87c78cf73fc48589b307e392955351fe249b746d34042c8f295282098"
+      "digest": "760327edc88fecfb0f5e2f6a02ef1a8584451fa6069f5f58b32e5ce981010166"
     },
     {
       "job": "release.yml github-release",
