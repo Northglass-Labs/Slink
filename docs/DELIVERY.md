@@ -374,7 +374,9 @@ tools), and installs the hash locks `pip-compile` makes of them,
 the command, pip-compile with `--allow-unsafe --generate-hashes
 --strip-extras` for Python 3.12; Dependabot keeps that header, reads the
 Python version from it, and compiles both locks again on its pull requests
-with the same options. Tests fail when a lock does not satisfy its sources,
+with the same options, except `--allow-unsafe`, which it passes only to a
+lock that pins pip, setuptools or distribute (ADR 0002 says what that
+leaves to a person). Tests fail when a lock does not satisfy its sources,
 leaves a package without hashes, names an index, or when the development lock
 pins a package the image ships at a different version, since CI would then
 test one version and the image ship another.
