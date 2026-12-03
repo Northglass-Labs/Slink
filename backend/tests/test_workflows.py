@@ -7,6 +7,7 @@ with a stand-in `gh` that answers from fixtures, so the shell and jq that run
 in CI are what is tested.
 """
 
+import hashlib
 import importlib.util
 import json
 import re
@@ -17,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_release_hygiene import is_build_file
+from tests.test_release_hygiene import declared, is_build_file
 
 pytestmark = pytest.mark.no_db
 
@@ -58,8 +59,16 @@ def step(job, *, id=None, name=None):
 
 
 def folded(text):
-    """An `if:` written as a folded block, as its conditions joined by &&."""
-    return [part.strip() for part in " ".join(text.split()).split("&&")]
+    """An `if:` written as a folded block, as its conditions joined by && outside any parentheses: a parenthesised
+    group is one condition, whatever it joins inside."""
+    text = " ".join(text.split())
+    parts, depth, start = [], 0, 0
+    for index, character in enumerate(text):
+        depth += {"(": 1, ")": -1}.get(character, 0)
+        if depth == 0 and text.startswith("&&", index) and index >= start:
+            parts.append(text[start:index].strip())
+            start = index + 2
+    return parts + [text[start:].strip()]
 
 
 requires_jq = pytest.mark.skipif(shutil.which("jq") is None or shutil.which("bash") is None, reason="needs bash and jq")
@@ -256,18 +265,20 @@ def test_the_frontend_installs_without_install_scripts_and_audits_after_its_test
 def test_the_backend_audits_what_ships_with_the_pinned_pip_audit(flows):
     job = job_of(flows, "ci.yml", "backend")
     runs = [candidate.get("run") for candidate in job["steps"] if "run" in candidate]
-    assert "pip install --require-hashes -r requirements-dev.lock" in runs
+    install = "pip install --require-hashes --only-binary :all: -r requirements-dev.txt"
+    assert install in runs
     audit = (
         'pip-audit --strict --disable-pip --require-hashes --progress-spinner off '
-        '--cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.lock'
+        '--cache-dir "$RUNNER_TEMP/pip-audit" -r requirements.txt'
     )
     assert audit in runs
-    assert runs.index(audit) > runs.index("pip install --require-hashes -r requirements-dev.lock")
+    assert runs.index(audit) > runs.index(install)
     # pip-audit is the development lock's, at an exact version, never the version an action installs that day.
     assert not any(str(candidate.get("uses", "")).startswith("pypa/gh-action-pip-audit@") for candidate in job["steps"])
-    declared = (ROOT / "backend" / "requirements-dev.txt").read_text()
-    assert re.search(r"^pip-audit==\d+\.\d+\.\d+\b", declared, re.M)
-    assert re.search(r"^pip-audit==\d+\.\d+\.\d+ \\$", (ROOT / "backend" / "requirements-dev.lock").read_text(), re.M)
+    assert re.search(r"^pip-audit==\d+\.\d+\.\d+\b", (ROOT / "backend" / "requirements-dev.in").read_text(), re.M)
+    assert re.search(r"^pip-audit==\d+\.\d+\.\d+ \\$", (ROOT / "backend" / "requirements-dev.txt").read_text(), re.M)
+    setup = next(candidate for candidate in job["steps"] if str(candidate.get("uses", "")).startswith("actions/setup-python@"))
+    assert setup["with"]["cache-dependency-path"].split() == ["backend/requirements.txt", "backend/requirements-dev.txt"]
 
 
 def test_the_action_tags_job_asks_github_about_each_actions_tag_with_a_read_only_token(flows):
@@ -279,7 +290,8 @@ def test_the_action_tags_job_asks_github_about_each_actions_tag_with_a_read_only
     assert steps[1]["uses"].startswith("actions/setup-python@")
     # No package cache, as in a job that holds a token: nothing restored from another run's cache.
     assert "cache" not in (steps[1].get("with") or {})
-    assert steps[2]["run"] == "pip install --require-hashes -r backend/requirements.lock"
+    # The checker's own lock, which the merge job never merges (test_release_hygiene.py).
+    assert steps[2]["run"] == "pip install --require-hashes --only-binary :all: -r scripts/requirements.txt"
     assert steps[3]["run"] == "python scripts/workflow_pins.py --online"
     assert steps[3]["env"] == {"GH_TOKEN": "${{ github.token }}"}
     assert len(steps) == 4
@@ -288,17 +300,23 @@ def test_the_action_tags_job_asks_github_about_each_actions_tag_with_a_read_only
 # --- The merge job ----------------------------------------------------------------------------------------------------
 
 
-def test_the_merge_job_is_for_dependabots_frontend_npm_updates_into_main_only(flows):
+def test_the_merge_job_is_for_dependabots_frontend_npm_and_backend_pip_updates_into_main_only(flows):
     # A pull_request run uses the pull request's own copy of this workflow, so an Actions update would run the
-    # fetch-metadata it proposes, with the write token. The branch that may merge is allowed, rather than others
-    # excluded, so a kind of branch nobody thought of waits for review too.
+    # fetch-metadata it proposes, with the write token. The branches that may merge are allowed, rather than others
+    # excluded, so a kind of branch nobody thought of waits for review too: the pins check's own lock
+    # (dependabot/pip/scripts/) among them.
     assert folded(merge_job(flows)["if"]) == [
         "github.event_name == 'pull_request'",
         "github.event.pull_request.user.login == 'dependabot[bot]'",
         "github.actor == 'dependabot[bot]'",
-        "startsWith(github.head_ref, 'dependabot/npm_and_yarn/frontend/')",
+        "(startsWith(github.head_ref, 'dependabot/npm_and_yarn/frontend/') || startsWith(github.head_ref, 'dependabot/pip/backend/'))",
         "github.event.pull_request.base.ref == 'main'",
     ]
+
+
+def test_the_folded_condition_reader_keeps_a_parenthesised_group_whole():
+    assert folded("a &&\n(b || c && d) && e") == ["a", "(b || c && d)", "e"]
+    assert folded("(a && b)") == ["(a && b)"]
 
 
 def test_the_merge_job_needs_every_other_check(flows):
@@ -327,8 +345,9 @@ def test_the_merge_job_runs_nothing_of_the_pull_request(flows):
 def test_the_merge_job_checks_in_this_order(flows):
     assert [candidate["name"] for candidate in merge_job(flows)["steps"]] == [
         "Read the update type",
-        "Find updates that npm's ^ treats as breaking below 1.0",
+        "Find updates that may break below 1.0",
         "Find toolchain and indirect updates, which the daily run takes",
+        "Find indirect Python updates, which the daily run takes",
         "Label it for the daily run",
         "Check that main has not moved",
         "Merge the tested commit",
@@ -353,8 +372,9 @@ def test_the_merge_merges_only_the_tested_commit_of_a_patch_or_minor_update_that
         "!contains(github.event.pull_request.body, '_Description has been truncated_')",
         "steps.below-one.outcome == 'success'",
         "steps.below-one.outputs.held == ''",
-        "steps.toolchain.outcome == 'success'",
-        "steps.toolchain.outputs.toolchain == ''",
+        # The hold step that ran for this branch's ecosystem (each runs only for its own, below) passed and held nothing.
+        "((steps.toolchain.outcome == 'success' && steps.toolchain.outputs.toolchain == '') || "
+        "(steps.python.outcome == 'success' && steps.python.outputs.held == ''))",
         "steps.base.outputs.current == 'true'",
     ]
 
@@ -367,7 +387,7 @@ def dependency(name, before, after, kind):
 
 
 @requires_jq
-def test_holds_what_npms_caret_treats_as_breaking_below_one(flows, tmp_path):
+def test_holds_what_may_break_below_one(flows, tmp_path):
     check = step(merge_job(flows), id="below-one")
     assert check["env"] == {"DEPENDENCIES": "${{ steps.metadata.outputs.updated-dependencies-json }}"}
 
@@ -389,6 +409,12 @@ def test_holds_what_npms_caret_treats_as_breaking_below_one(flows, tmp_path):
     assert held([dependency("padded", "01.2.3", "01.3.0", "minor")])["output"] == "held=padded 01.2.3 to 01.3.0\n"
     assert held([dependency("padded", "01.2.3", "01.2.4", "patch")])["output"] == "held=\n"
     assert held([dependency("react", "19.3.0-rc.1", "19.3.0", "minor"), dependency("vite", "8.3.8", "8.3.9+build.2", "patch")])["output"] == "held=\n"
+    # Python's packages, by semantic versioning's own rule: anything may change below 1.0.
+    assert held([dependency("fastapi", "0.165.0", "0.166.0", "minor")])["output"] == "held=fastapi 0.165.0 to 0.166.0\n"
+    assert held([dependency("fastapi", "0.165.0", "0.165.1", "patch")])["output"] == "held=\n"
+    assert held([dependency("python-multipart", "0.0.34", "0.0.35", "patch")])["output"] == "held=python-multipart 0.0.34 to 0.0.35\n"
+    assert held([dependency("sqlalchemy", "2.1.9", "2.2.0", "minor"), dependency("pytest", "9.2.0", "9.2.1rc1", "patch")])["output"] == "held=\n"
+    assert held([dependency("tzdata", "2025.2", "2026.3", "major")])["output"] == "held=tzdata 2025.2 to 2026.3\n"
     for unreadable in ("", "{}", "[]", "not json", '["drizzle-orm"]'):
         result = run_step(tmp_path, check["run"], {"DEPENDENCIES": unreadable})
         assert result["status"] != 0, unreadable
@@ -507,7 +533,8 @@ def test_the_toolchain_check_reads_the_lockfiles_as_data_with_the_jobs_own_token
     check = step(job, id="toolchain")
     label = step(job, id="daily-run")
     assert check["env"] == {"GH_TOKEN": "${{ github.token }}", "GH_REPO": "${{ github.repository }}"}
-    assert label["if"] == "steps.toolchain.outputs.toolchain != ''"
+    assert check["if"] == "startsWith(github.head_ref, 'dependabot/npm_and_yarn/frontend/')"
+    assert label["if"] == "steps.toolchain.outputs.toolchain != '' || steps.python.outputs.held != ''"
 
 
 @requires_jq
@@ -627,6 +654,166 @@ def test_reads_this_repositorys_own_frontend_lockfile(toolchain):
     assert toolchain.between(real, bumped("node_modules/cross-spawn")) == "toolchain=cross-spawn (indirect)\n"
 
 
+# The Python check -------------------------------------------------------------------------------------------------
+
+
+def pin(version, *via, digest=None):
+    """A pin of a compiled lock: its version, its "# via" note, and a hash of its own unless one is given."""
+    return {"version": version, "via": list(via), "hash": digest or hashlib.sha256(version.encode()).hexdigest()}
+
+
+def entry(name, pinned):
+    second = hashlib.sha256(pinned["hash"].encode()).hexdigest()
+    lines = [f"{name}=={pinned['version']} \\", f"    --hash=sha256:{pinned['hash']} \\", f"    --hash=sha256:{second}"]
+    via = pinned["via"]
+    lines += [f"    # via {via[0]}"] if len(via) == 1 else ["    # via"] + [f"    #   {source}" for source in via]
+    return "\n".join(lines)
+
+
+def compiled(packages, lock="requirements.txt", source="requirements.in"):
+    """A lock as pip-compile writes it (its header, then each pin, its hashes and its note, by name)."""
+    header = [
+        "#",
+        "# This file is autogenerated by pip-compile with Python 3.12",
+        "# by the following command:",
+        "#",
+        f"#    pip-compile --allow-unsafe --generate-hashes --no-index --output-file={lock} --strip-extras {source}",
+        "#",
+    ]
+    return "\n".join(header + [entry(name, pinned) for name, pinned in sorted(packages.items())]) + "\n"
+
+
+SHIPPED = {
+    "anyio": pin("4.16.0", "-r requirements.in", "httpx", "starlette"),
+    "fastapi": pin("0.165.0", "-r requirements.in"),
+    "httpx": pin("0.28.1", "-r requirements.in"),
+    "idna": pin("3.11", "anyio", "httpx"),
+    "pydantic": pin("2.12.5", "fastapi", "pydantic-settings"),
+    "pydantic-core": pin("2.41.5", "pydantic"),
+    "pydantic-settings": pin("2.16.3", "-r requirements.in"),
+    "python-dotenv": pin("1.2.1", "pydantic-settings"),
+    "starlette": pin("1.10.0", "-r requirements.in", "fastapi"),
+}
+TOOLS = {
+    "iniconfig": pin("2.3.0", "pytest"),
+    "pluggy": pin("1.6.0", "pytest"),
+    "pytest": pin("9.2.0", "-r requirements-dev.in"),
+}
+
+
+def python_locks(shipped=SHIPPED, tools=TOOLS):
+    return compiled(shipped), compiled({**shipped, **tools}, "requirements-dev.txt", "requirements-dev.in")
+
+
+def lock_contents(name, sha):
+    return f"api -H Accept: application/vnd.github.raw+json repos/example/app/contents/backend/{name}?ref={sha}"
+
+
+@pytest.fixture
+def python_check(flows, tmp_path):
+    check = step(merge_job(flows), id="python")
+
+    def between(before, after, extra=None):
+        routes = {COMMIT: MERGE_COMMIT, COMPARE: changed("backend/requirements.in", "backend/requirements.txt", "backend/requirements-dev.txt")}
+        for sha, (shipped, development) in ((MAIN, before), (MERGED, after)):
+            routes[lock_contents("requirements.txt", sha)] = shipped
+            routes[lock_contents("requirements-dev.txt", sha)] = development
+        routes.update(extra or {})
+        result = run_step(tmp_path, check["run"], {"GH_TOKEN": "stand-in", "GH_REPO": "example/app", "GITHUB_SHA": MERGED, "PATH": fake_gh(tmp_path, routes)})
+        return result["output"] if result["status"] == 0 else f"failed: {result['status']}"
+
+    def found(shipped=SHIPPED, tools=TOOLS, extra=None):
+        return between(python_locks(), python_locks(shipped, tools), extra)
+
+    found.between = between
+    return found
+
+
+def test_the_python_check_runs_for_backend_pip_updates_and_reads_the_locks_with_the_jobs_own_token(flows):
+    check = step(merge_job(flows), id="python")
+    assert check["if"] == "startsWith(github.head_ref, 'dependabot/pip/backend/')"
+    assert check["env"] == {"GH_TOKEN": "${{ github.token }}", "GH_REPO": "${{ github.repository }}"}
+
+
+@requires_jq
+def test_passes_a_python_update_with_whatever_moves_inside_its_own_tree(python_check):
+    assert python_check() == "held=\n"
+    assert python_check({**SHIPPED, "fastapi": pin("0.165.1", "-r requirements.in")}) == "held=\n"
+    # fastapi requires starlette and pydantic, pydantic requires pydantic-core, and so on down, as the notes say.
+    tree = {**SHIPPED, "fastapi": pin("0.165.1", "-r requirements.in"), "starlette": pin("1.10.1", "-r requirements.in", "fastapi"), "pydantic-core": pin("2.41.6", "pydantic")}
+    assert python_check(tree) == "held=\n"
+    assert python_check({**SHIPPED, "fastapi": pin("0.165.1", "-r requirements.in"), "idna": pin("3.12", "anyio", "httpx")}) == "held=\n"
+    gains = {**SHIPPED, "fastapi": pin("0.165.1", "-r requirements.in"), "annotated-doc": pin("0.0.4", "fastapi")}
+    assert python_check(gains) == "held=\n"
+    loses = {name: pinned for name, pinned in SHIPPED.items() if name != "python-dotenv"}
+    loses["pydantic-settings"] = pin("2.16.4", "-r requirements.in")
+    assert python_check(loses) == "held=\n"
+    # A development tool's own tree.
+    assert python_check(tools={**TOOLS, "pytest": pin("9.2.1", "-r requirements-dev.in"), "pluggy": pin("1.6.1", "pytest")}) == "held=\n"
+    # A direct dependency whose hashes changed, a wheel added to its version, moved like an update of its own.
+    assert python_check({**SHIPPED, "httpx": pin("0.28.1", "-r requirements.in", digest="0" * 64)}) == "held=\n"
+
+
+@requires_jq
+def test_holds_every_indirect_python_update(python_check):
+    # A security update skips the cooldown and names only the indirect package it bumps.
+    assert python_check({**SHIPPED, "idna": pin("3.12", "anyio", "httpx")}) == "held=idna (indirect)\n"
+    assert python_check(tools={**TOOLS, "pluggy": pin("1.6.1", "pytest")}) == "held=pluggy (indirect)\n"
+    assert python_check({**SHIPPED, "certifi": pin("2026.1.4", "httpx")}) == "held=certifi (indirect)\n"
+    assert python_check({name: pinned for name, pinned in SHIPPED.items() if name != "python-dotenv"}) == "held=python-dotenv (indirect)\n"
+    # A wheel added to a version that did not move: new code for some platform, under the same version.
+    assert python_check({**SHIPPED, "pydantic-core": pin("2.41.5", "pydantic", digest="0" * 64)}) == "held=pydantic-core (indirect)\n"
+    both = {**SHIPPED, "starlette": pin("1.10.1", "-r requirements.in", "fastapi"), "idna": pin("3.12", "anyio", "httpx"), "pydantic-core": pin("2.41.6", "pydantic")}
+    # starlette's tree holds anyio and idna, not pydantic-core.
+    assert python_check(both) == "held=pydantic-core (indirect)\n"
+
+
+@requires_jq
+def test_holds_a_python_update_that_changes_any_file_but_the_backend_requirement_files(python_check):
+    for files in (["backend/requirements.in"], ["backend/requirements-dev.in", "backend/requirements-dev.txt"]):
+        assert python_check(extra={COMPARE: changed(*files)}) == "held=\n"
+    assert python_check(extra={COMPARE: changed("backend/requirements.txt", "backend/app/main.py")}) == "held=backend/app/main.py (outside the Python requirement files)\n"
+    assert python_check(extra={COMPARE: changed("scripts/requirements.txt")}) == "held=scripts/requirements.txt (outside the Python requirement files)\n"
+    assert python_check(extra={COMPARE: changed("requirements.txt")}) == "held=requirements.txt (outside the Python requirement files)\n"
+    renamed = json.dumps({"files": [{"filename": "backend/requirements.txt", "previous_filename": "backend/old.txt", "status": "renamed"}]})
+    assert python_check(extra={COMPARE: renamed}) == "held=backend/old.txt (outside the Python requirement files)\n"
+
+
+@requires_jq
+def test_fails_and_merges_nothing_when_a_python_lock_or_the_tested_merge_cannot_be_read(python_check):
+    shipped, development = python_locks()
+    for unreadable in ("", "not a lock\n", compiled({})):
+        assert python_check.between((shipped, development), (unreadable, development)).startswith("failed"), unreadable
+    marked = shipped.replace("idna==3.11 \\", "idna==3.11 ; sys_platform == 'win32' \\")
+    assert python_check.between((shipped, development), (marked, development)).startswith("failed")
+    assert python_check.between((shipped, development), (shipped + "--index-url https://example.test/simple\n", development)).startswith("failed")
+    assert python_check(extra={COMPARE: None}).startswith("failed")
+    assert python_check(extra={COMPARE: json.dumps({"files": []})}).startswith("failed")
+    assert python_check(extra={lock_contents("requirements-dev.txt", MAIN): None}).startswith("failed")
+    assert python_check(extra={COMMIT: json.dumps({"sha": MERGED, "parents": []})}).startswith("failed")
+    assert python_check(extra={COMMIT: None}).startswith("failed")
+
+
+@requires_jq
+def test_reads_this_repositorys_own_python_locks(python_check):
+    real = ((ROOT / "backend" / "requirements.txt").read_text(), (ROOT / "backend" / "requirements-dev.txt").read_text())
+
+    def bumped(name, version):
+        pattern = re.compile(rf"^{re.escape(name)}==\S+ \\$", re.M)
+        assert all(pattern.search(text) for text in real), name
+        return tuple(pattern.sub(f"{name}=={version} \\\\", text) for text in real)
+
+    assert python_check.between(real, real) == "held=\n"
+    for direct in ("fastapi", "sqlalchemy", "pyjwt", "uvicorn"):
+        assert python_check.between(real, bumped(direct, "99.0.0")) == "held=\n", direct
+    assert python_check.between(real, bumped("idna", "99.0.0")) == "held=idna (indirect)\n"
+    tools = re.compile(r"^pytest==\S+ \\$", re.M)
+    assert python_check.between(real, (real[0], tools.sub("pytest==99.0.0 \\\\", real[1]))) == "held=\n"
+    unsafe = re.compile(r"^pip==\S+ \\$", re.M)
+    assert unsafe.search(real[1])
+    assert python_check.between(real, (real[0], unsafe.sub("pip==99.0.0 \\\\", real[1]))) == "held=pip (indirect)\n"
+
+
 @requires_jq
 def held_patterns(flows):
     """The toolchain step's two patterns, roots and named packages, as Python reads them."""
@@ -711,6 +898,8 @@ UPDATE = {
     "HELD": "",
     "TOOLCHAIN_STEP": "success",
     "TOOLCHAIN": "",
+    "PYTHON_STEP": "skipped",
+    "PYTHON": "",
     "BASE_CURRENT": "true",
 }
 
@@ -738,9 +927,23 @@ def test_says_plainly_in_the_summary_what_happened(flows, tmp_path):
         f"Left for review: {url}. Whether it moves the build toolchain, what that runs, or an indirect dependency could not be read (failure)."
     )
     assert summary(MERGE="skipped", HELD="drizzle-orm 0.45.4 to 0.46.0") == (
-        f"Left for review: {url} updates drizzle-orm 0.45.4 to 0.46.0. Below 1.0, npm's ^ treats a minor update as breaking, "
-        "and below 0.1 a patch too (a version that cannot be read, shown as it came or as ?, counts as below 0.1), so such an update waits for a person."
+        f"Left for review: {url} updates drizzle-orm 0.45.4 to 0.46.0. Below 1.0 a minor update may break (npm's ^ treats it "
+        "as breaking, and semantic versioning lets anything change), and below 0.1 a patch too (a version that cannot be read, "
+        "shown as it came or as ?, counts as below 0.1), so such an update waits for a person."
     )
+    # A backend pip update: the Python check ran, the frontend's toolchain check did not.
+    pip = {"TOOLCHAIN_STEP": "skipped", "PYTHON_STEP": "success"}
+    assert summary(MERGE="success", **pip).startswith(f"Merged {url} at ")
+    assert summary(MERGE="skipped", **pip, PYTHON="idna (indirect)", LABELLED="success") == (
+        f"Left for the daily run: {url} moves idna (indirect): an indirect Python update, or a file outside the requirement "
+        "files, none of which this job merges. It is labelled daily-run."
+    )
+    assert summary(MERGE="skipped", TOOLCHAIN_STEP="skipped", PYTHON_STEP="failure") == (
+        f"Left for review: {url}. Whether it moves an indirect Python package, or a file outside the requirement files, "
+        "could not be read (failure)."
+    )
+    assert summary(MERGE="skipped", **pip, HELD="fastapi 0.165.0 to 0.166.0").startswith(f"Left for review: {url} updates fastapi 0.165.0 to 0.166.0. Below 1.0")
+    assert summary(MERGE="skipped", **pip, BASE_CURRENT="false", TESTED_BASE="2" * 40, MAIN_HEAD="3" * 40).startswith(f"Left for review: {url} was tested on main")
     assert summary(MERGE="skipped", UPDATE_TYPE="version-update:semver-major") == (
         f"Left for review: {url} is version-update:semver-major, maintainer changes: false, description truncated: false. "
         "Only a patch or minor update whose maintainers did not change and whose description is complete is merged."
@@ -774,13 +977,11 @@ def test_the_audit_checks_each_ecosystem_that_ships_strictly(flows):
     assert set(jobs) == {"npm", "python", "images"}
     npm = [candidate.get("run") for candidate in jobs["npm"]["steps"] if "run" in candidate]
     assert npm == ["npm ci --ignore-scripts", "npm run audit -- --strict"]
-    python = [candidate.get("run") for candidate in jobs["python"]["steps"] if "run" in candidate]
-    assert python[0] == "pip install --require-hashes -r requirements-dev.lock"
-    for lock_file in ("requirements.lock", "requirements-dev.lock"):
-        assert (
-            'pip-audit --strict --disable-pip --require-hashes --progress-spinner off '
-            f'--cache-dir "$RUNNER_TEMP/pip-audit" -r {lock_file}'
-        ) in python
+    python = [(candidate.get("working-directory"), candidate.get("run")) for candidate in jobs["python"]["steps"] if "run" in candidate]
+    assert python[0] == ("backend", "pip install --require-hashes --only-binary :all: -r requirements-dev.txt")
+    audit = 'pip-audit --strict --disable-pip --require-hashes --progress-spinner off --cache-dir "$RUNNER_TEMP/pip-audit" -r {}'
+    # Each compiled lock: what the API image ships, the development tools, and the pins check's own.
+    assert python[1:] == [("backend", audit.format("requirements.txt")), ("backend", audit.format("requirements-dev.txt")), ("scripts", audit.format("requirements.txt"))]
 
 
 def test_the_audit_scans_both_published_images_as_a_release_does(flows):
@@ -831,6 +1032,7 @@ def test_dependabot_covers_every_ecosystem_that_ships(dependabot):
         ("github-actions", "/"),
         ("npm", "/frontend"),
         ("pip", "/backend"),
+        ("pip", "/scripts"),
     ]
 
 
@@ -865,6 +1067,26 @@ def test_npm_groups_stay_small_so_dependabot_does_not_cut_a_description_short(de
         assert len(dependencies) <= 5, (name, dependencies)
     assert npm["groups"]["vite"]["patterns"] == ["vite", "@vitejs/*", "tailwindcss", "@tailwindcss/*"]
     assert int(npm["open-pull-requests-limit"]) > len(groups)
+
+
+def test_python_groups_stay_small_so_dependabot_does_not_cut_a_description_short(dependabot):
+    # As for npm. Dependabot compares Python names normalized, in any letter case.
+    pip = update_for(dependabot, "pip", "/backend")
+    groups = list(pip["groups"].items())
+    assert groups[-1] == ("backend-major", {"patterns": ["*"], "update-types": ["major"]})
+    minor_and_patch = groups[:-1]
+    for name, group in minor_and_patch:
+        assert group["update-types"] == ["minor", "patch"], name
+    assert minor_and_patch[-1] == ("backend-minor-patch", {"patterns": ["*"], "update-types": ["minor", "patch"]})
+    members = {name: [] for name, _ in minor_and_patch}
+    for source in ("backend/requirements.in", "backend/requirements-dev.in"):
+        for requirement in declared(source):
+            dependency_name = re.sub(r"[-_.]+", "-", requirement.name).lower()
+            group = next(name for name, group in minor_and_patch if any(matches(pattern.lower(), dependency_name) for pattern in group["patterns"]))
+            members[group].append(dependency_name)
+    for name, dependencies in members.items():
+        assert len(dependencies) <= 5, (name, dependencies)
+    assert int(pip["open-pull-requests-limit"]) > len(groups)
 
 
 def test_dependabot_keeps_the_holds_ci_depends_on(dependabot):
