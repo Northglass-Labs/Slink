@@ -803,12 +803,13 @@ def test_the_audit_scans_both_published_images_as_a_release_does(flows):
         {key: value for key, value in entry.items() if key != "image"} for entry in release["strategy"]["matrix"]["include"]
     ]
     assert images["services"] == release["services"]
-    scans = [index for index, candidate in enumerate(release["steps"]) if uses(candidate, "aquasecurity/trivy-action")]
+    scans = scan_steps(release)
     assert len(scans) == 2
-    assert images["steps"] == release["steps"][: scans[-1] + 1]
-    for index in scans:
-        assert release["steps"][index]["with"]["exit-code"] == "1"
-        assert release["steps"][index]["with"]["severity"] == "CRITICAL,HIGH"
+    assert images["steps"] == release["steps"][: release["steps"].index(scans[-1]) + 1]
+
+
+def scan_steps(job):
+    return [candidate for candidate in job["steps"] if str(candidate.get("name", "")).startswith("Scan the ")]
 
 
 # --- The release ------------------------------------------------------------------------------------------------------
@@ -823,20 +824,35 @@ def test_the_release_runs_only_for_a_version_tag_and_runs_no_package_manager_bes
 
 
 SCANNED = "localhost:5000/slink-${{ matrix.name }}@${{ steps.build.outputs.digest }}"
+# Trivy as a container pinned by digest, given nothing of the runner's but the host network, to reach the job's
+# registry: no file, no variable, no token.
+SCANNER = re.compile(
+    r"docker run --rm --network host (?P<image>aquasec/trivy:(?P<version>\d+\.\d+\.\d+)@sha256:[0-9a-f]{64}) "
+    r'image --platform (?P<platform>linux/[a-z0-9]+) --image-src remote --exit-code 1 --ignore-unfixed --severity CRITICAL,HIGH "\$IMAGE"'
+)
+# Actions handed the job's token by default: trivy-action passes it to setup-trivy, whose checkout leaves it on disk.
+TOKEN_BY_DEFAULT = ("aquasecurity/trivy-action", "aquasecurity/setup-trivy")
 
 
 def test_the_release_publishes_the_digest_it_scanned_on_both_platforms_from_one_uncached_build(flows):
-    # The #77 review: the release scanned a fresh amd64 build, then built again to push, from the Actions cache, for
-    # amd64 and arm64. A cached `apt-get upgrade` layer would ship stale packages while the scan read 0/0, and arm64
-    # was never scanned. Now one build of both platforms, with no cache, goes to the job's own registry; each platform
-    # is scanned there by digest; and only then does the publishing credential reach the runner, to copy that digest.
+    # The #77 review, round 1: the release scanned a fresh amd64 build, then built again to push, from the Actions
+    # cache, for amd64 and arm64, so a cached `apt-get upgrade` layer could ship while the scan read 0/0, and arm64 was
+    # never scanned. Now one build of both platforms, with no cache, goes to the job's own registry, and each platform
+    # is scanned there by digest before that digest is copied to GHCR. Round 2: trivy-action handed the job's token to
+    # setup-trivy, whose checkout left it on disk from the first scan on, with the scanner on PATH for every later
+    # step, publish included. So the scanner is a container pinned by digest, and no GHCR login exists before both
+    # scans: before the login run only the checkout, the builder, the build and the scans.
     job = flows["release.yml"].value["jobs"]["build-and-publish"]
     steps = job["steps"]
     [registry] = job["services"].values()
     assert re.fullmatch(r"registry:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}", registry["image"])
-    assert registry["ports"] == ["5000:5000"]
+    assert registry["ports"] == ["127.0.0.1:5000:5000"]  # the runner's loopback only
     [buildx] = [candidate for candidate in steps if uses(candidate, "docker/setup-buildx-action")]
-    assert buildx["with"] == {"driver-opts": "network=host"}  # so the builder reaches the job's registry
+    assert list(buildx["with"]) == ["driver-opts"]
+    # On the runner's network, to reach the job's registry, with BuildKit itself pinned by digest.
+    options = buildx["with"]["driver-opts"].split()
+    assert len(options) == 2 and options[0] == "network=host"
+    assert re.fullmatch(r"image=moby/buildkit:v\d+\.\d+\.\d+@sha256:[0-9a-f]{64}", options[1]), options
     # One build, so no second one, unscanned, can be what is pushed.
     [build] = [candidate for candidate in steps if uses(candidate, "docker/build-push-action")]
     given = build["with"]
@@ -845,19 +861,24 @@ def test_the_release_publishes_the_digest_it_scanned_on_both_platforms_from_one_
     assert (given["push"], given["no-cache"]) == ("true", "true")
     assert given["tags"] == "localhost:5000/slink-${{ matrix.name }}:candidate"
     assert not {"cache-from", "cache-to", "load", "outputs"} & set(given)
-    scans = [candidate for candidate in steps if uses(candidate, "aquasecurity/trivy-action")]
-    assert [scan["env"]["TRIVY_PLATFORM"] for scan in scans] == given["platforms"].split(",")
+    scans = scan_steps(job)
+    found = [SCANNER.fullmatch(scan.get("run", "").strip()) for scan in scans]
+    assert found and all(found), [scan.get("run") for scan in scans]
+    assert [match["platform"] for match in found] == given["platforms"].split(",")
+    assert len({match["image"] for match in found}) == 1
+    assert tuple(int(part) for part in found[0]["version"].split(".")) >= (0, 70, 0)
     for scan in scans:
-        assert scan["env"] == {"TRIVY_PLATFORM": scan["env"]["TRIVY_PLATFORM"], "TRIVY_IMAGE_SRC": "remote"}
-        assert scan["with"] == {
-            "image-ref": SCANNED,
-            "format": "table",
-            "exit-code": "1",
-            "ignore-unfixed": "true",
-            "severity": "CRITICAL,HIGH",
-            "cache": "false",
-        }
+        assert scan["env"] == {"IMAGE": SCANNED}
     [login] = [candidate for candidate in steps if uses(candidate, "docker/login-action")]
+    before = steps[: steps.index(login)]
+    assert [str(candidate.get("uses", "run")).split("@")[0] for candidate in before] == [
+        "actions/checkout",
+        "docker/setup-buildx-action",
+        "docker/build-push-action",
+        "run",
+        "run",
+    ]
+    assert before[3:] == scans
     publish = step(job, name="Publish the scanned digest")
     [attest] = [candidate for candidate in steps if uses(candidate, "actions/attest-build-provenance")]
     order = [steps.index(candidate) for candidate in (build, *scans, login, publish, attest)]
@@ -868,9 +889,20 @@ def test_the_release_publishes_the_digest_it_scanned_on_both_platforms_from_one_
         "DIGEST": "${{ steps.build.outputs.digest }}",
     }
     assert attest["with"]["subject-digest"] == "${{ steps.build.outputs.digest }}"
-    # Nothing restored from, or saved to, the Actions cache: not the build or Trivy's database.
+    # Nothing restored from, or saved to, the Actions cache: the scans fetch Trivy's database afresh in their container.
     for candidate in steps:
         assert not {"cache-from", "cache-to", "cache-binary"} & set(candidate.get("with") or {}), candidate.get("name")
+
+
+def test_no_workflow_uses_an_action_that_leaves_the_jobs_token_on_disk(flows):
+    found = [
+        (name, job_name, candidate.get("uses"))
+        for name, workflow in flows.items()
+        for job_name, job in workflow.value["jobs"].items()
+        for candidate in job.get("steps", [])
+        if any(uses(candidate, action) for action in TOKEN_BY_DEFAULT)
+    ]
+    assert found == []
 
 
 @requires_jq
