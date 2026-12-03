@@ -287,23 +287,6 @@ def build_files():
 
 
 @pytest.mark.parametrize(
-    "text",
-    [
-        "FROM x\nRUN --mount=type=secret,id=t cat /run/secrets/t\n",
-        "FROM x\nRUN --mount=type=Secret,id=t cat /run/secrets/t\n",
-        "FROM x\nRUN --MOUNT=TYPE=SECRET,ID=t cat /run/secrets/t\n",
-        "FROM x\nRUN --mount=id=t,type=secret cat /run/secrets/t\n",
-        "FROM x\nRUN --mount=type=SSH git clone x\n",
-        "FROM x\nRUN \\\n  --mount=type=secret,id=t \\\n  cat /run/secrets/t\n",
-        "FROM x\nRUN \\\n  # a comment inside\n  --mount=type=secret,id=t cat\n",
-        "# escape=`\nFROM x\nRUN `\n  --mount=type=secret,id=t cat\n",
-    ],
-)
-def test_the_mount_check_finds_a_secret_or_ssh_mount_however_it_is_written(text):
-    assert any(SECRET_MOUNT.search(instruction) for instruction in dockerfile_instructions(text)), dockerfile_instructions(text)
-
-
-@pytest.mark.parametrize(
     "name, build",
     [
         ("Dockerfile", True),
@@ -322,17 +305,106 @@ def test_a_build_file_is_named_like_one_in_any_letter_case(name, build):
     assert is_build_file(name) == build, name
 
 
-def test_the_mount_check_passes_a_cache_mount():
-    assert not any(SECRET_MOUNT.search(i) for i in dockerfile_instructions("FROM x\nRUN --mount=type=cache,target=/root/.npm npm ci\n"))
+def mount_problems(instruction):
+    """Every `--mount` in an instruction that is not allowed."""
+    return [match.group(0) for match in SECRET_MOUNT.finditer(instruction)]
 
 
-def test_no_build_file_mounts_a_secret_or_an_ssh_agent():
-    # The #70 review passed the release's token into the image build with RUN --mount=type=Secret.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "FROM x\nRUN --mount=type=secret,id=t cat /run/secrets/t\n",
+        "FROM x\nRUN --mount=type=Secret,id=t cat /run/secrets/t\n",
+        "FROM x\nRUN --MOUNT=TYPE=SECRET,ID=t cat /run/secrets/t\n",
+        "FROM x\nRUN --mount=id=t,type=secret cat /run/secrets/t\n",
+        "FROM x\nRUN --mount=type=SSH git clone x\n",
+        "FROM x\nRUN \\\n  --mount=type=secret,id=t \\\n  cat /run/secrets/t\n",
+        "FROM x\nRUN \\\n  # a comment inside\n  --mount=type=secret,id=t cat\n",
+        "# escape=`\nFROM x\nRUN `\n  --mount=type=secret,id=t cat\n",
+        # The round-3 reviews: BuildKit expands an ARG in a mount's options, and unquotes them, before it reads the type.
+        "FROM x\nARG T=secret\nRUN --mount=type=$T,id=t cat /run/secrets/t\n",
+        "FROM x\nARG T=secret\nRUN --mount=type=${T},id=t cat /run/secrets/t\n",
+        "FROM x\nARG M=type=secret,id=t\nRUN --mount=$M cat /run/secrets/t\n",
+        'FROM x\nRUN --mount=type="secret",id=t cat /run/secrets/t\n',
+        "FROM x\nRUN --mount=type='secret',id=t cat /run/secrets/t\n",
+        "FROM x\nRUN --mount=type=se\\cret,id=t cat /run/secrets/t\n",
+        "FROM x\nRUN --mount=id=t cat /run/secrets/t\n",  # no type: the check does not guess BuildKit's default
+        "FROM x\nRUN --mount=type=cache,type=secret,id=t cat /run/secrets/t\n",
+        "FROM x\nRUN --mount=type=cache,target=/x --mount=type=secret,id=t cat /run/secrets/t\n",
+        "FROM x\nRUN --mount type=secret,id=t cat /run/secrets/t\n",
+    ],
+)
+def test_the_mount_check_refuses_every_mount_but_a_literal_cache_bind_or_tmpfs(text):
+    assert any(mount_problems(instruction) for instruction in dockerfile_instructions(text)), dockerfile_instructions(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "FROM x\nRUN --mount=type=cache,target=/root/.npm npm ci\n",
+        "FROM x\nRUN --mount=type=bind,source=package.json,target=/app/package.json npm ci\n",
+        "FROM x\nRUN --mount=type=tmpfs,target=/tmp make\n",
+        "FROM x\nRUN --MOUNT=TYPE=CACHE,target=/x make\n",
+        "FROM x\nRUN --mount=type=cache,target=/a --mount=type=tmpfs,target=/b make\n",
+        "FROM x\nRUN echo no mounts here\n",
+    ],
+)
+def test_the_mount_check_passes_a_literal_cache_bind_or_tmpfs_mount(text):
+    assert not any(mount_problems(instruction) for instruction in dockerfile_instructions(text))
+
+
+def test_no_build_file_mounts_anything_but_a_literal_cache_bind_or_tmpfs():
+    # The #70 review passed the release's token into the image build with RUN --mount=type=Secret, and its third round
+    # with an ARG and a quoted type.
     files = build_files()
     assert {path.relative_to(ROOT).as_posix() for path in files} >= {"backend/Dockerfile", "frontend/Dockerfile"}
     for path in files:
-        found = [i for i in dockerfile_instructions(path.read_text()) if SECRET_MOUNT.search(i)]
+        found = [i for i in dockerfile_instructions(path.read_text()) if mount_problems(i)]
         assert found == [], path
+
+
+DIGEST = "0123456789abcdef" * 4
+
+
+def syntax_problems(text):
+    """The `# syntax=` lines of a Dockerfile that name anything but docker/dockerfile pinned by digest."""
+    return []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "# syntax=docker/dockerfile:1",
+        "#syntax=docker/dockerfile:1.7",
+        "# SYNTAX = docker/dockerfile:1",
+        f"# syntax=evil/frontend@sha256:{DIGEST}",
+        f"# syntax=docker/dockerfile-upstream:master@sha256:{DIGEST}",
+        f"# syntax=ghcr.io/docker/dockerfile:1@sha256:{DIGEST}",
+        "# syntax=docker/dockerfile:1@sha256:0123",
+        f"# syntax=docker/dockerfile:1@sha256:{DIGEST.upper()}",
+    ],
+)
+def test_a_syntax_line_names_docker_dockerfile_pinned_by_digest_or_fails(line):
+    # The round-3 review: a frontend image runs inside the build, and could mount anything.
+    assert syntax_problems(f"{line}\nFROM x\nRUN make\n") != [], line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"# syntax=docker/dockerfile:1.7@sha256:{DIGEST}",
+        f"# syntax=docker/dockerfile@sha256:{DIGEST}",
+        f"# syntax=docker.io/docker/dockerfile:1@sha256:{DIGEST}",
+        "# a comment",
+    ],
+)
+def test_a_syntax_line_pinned_by_digest_passes(line):
+    assert syntax_problems(f"{line}\nFROM x\n") == []
+
+
+def test_no_build_file_names_a_frontend_but_docker_dockerfile_pinned_by_digest():
+    for path in build_files():
+        assert syntax_problems(path.read_text()) == [], path
 
 
 def test_the_development_lock_pins_what_production_ships():

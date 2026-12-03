@@ -757,6 +757,97 @@ def test_the_reviews_nightly_publisher_fails_two_ways(wp):
     assert any("nightly.yml publish" in problem and "context" in problem for problem in problems), problems
 
 
+# --- #70 review, round 3: every matrix combination, real directories, odd permissions -----------------------------
+
+RELEASE = (ROOT / ".github" / "workflows" / "release.yml").read_text()
+
+
+def test_a_matrix_dimension_beside_include_is_refused_and_never_printed(wp):
+    # The round-3 review: `name: [api, frontend, docs]` above the release matrix's `include` gave the `docs` combination
+    # no context, so the build action fell back to the Git context with the job's token, and --print blessed it.
+    text = RELEASE.replace("      matrix:\n        include:\n", "      matrix:\n        name: [api, frontend, docs]\n        include:\n", 1)
+    assert text != RELEASE
+    workflow = wp.read_workflow("release.yml", text)
+    assert workflow.problems == []
+    problems = wp.build_input_problems([workflow])
+    assert any("release.yml build-and-publish" in problem and "matrix" in problem for problem in problems), problems
+    others = [found for found in wp.read_workflows(ROOT) if found.name != "release.yml"]
+    printed, jobs = wp.printable_pins([*others, workflow], wp.read_pins(ROOT))
+    assert printed != [] and jobs == {}
+
+
+@pytest.mark.parametrize(
+    "matrix",
+    [
+        "        context: [backend, frontend]\n",  # a list: every combination has one, but the rule takes include alone
+        "        include:\n          - context: backend\n          - name: docs\n",  # an entry with no context
+        "        include:\n          - context: backend\n        exclude:\n          - context: frontend\n",
+        "        include: ${{ fromJSON(vars.MATRIX) }}\n",
+        "        include: []\n",
+        "        include:\n          - context: [backend]\n",
+        "        include:\n          - context: backend\n          - context: '{{defaultContext}}'\n",
+    ],
+)
+def test_a_matrix_context_comes_from_an_include_only_matrix_whose_every_entry_gives_a_path(wp, matrix):
+    text = (
+        "on: push\npermissions:\n  contents: read\njobs:\n  a:\n    runs-on: x\n    strategy:\n      matrix:\n"
+        + matrix
+        + f"    steps:\n      - uses: docker/build-push-action@{SHA} # v7.4.0\n        with:\n          context: ${{{{ matrix.context }}}}\n"
+    )
+    workflow = wp.read_workflow("ci.yml", text)
+    assert workflow.problems == [], workflow.problems
+    assert wp.build_input_problems([workflow]) != [], matrix
+
+
+@pytest.mark.parametrize("context", ["..", "../", "backend/..", "backend/../..", "/", "/usr", "backend//app"])
+def test_a_context_outside_the_repository_is_refused_though_it_exists(wp, context):
+    # Each is a directory on any runner, so the refusal is not because it is missing.
+    assert (Path(context) if context.startswith("/") else ROOT / context).is_dir(), context
+    workflow = wp.read_workflow("ci.yml", BUILD.format(strategy="", given=f"          context: {context}\n"))
+    assert wp.build_input_problems([workflow]) != [], context
+
+
+@pytest.mark.parametrize(
+    "context, refused",
+    [
+        ("frontend", False),
+        ("frontend/src", False),
+        ("./frontend/", False),
+        ("web", True),  # the review's tracked symlink to the runner's home
+        ("web/", True),
+        ("./web", True),
+        ("frontend/link", True),
+        ("alias/src", True),
+    ],
+)
+def test_a_context_through_a_symbolic_link_is_refused(wp, tmp_path, context, refused):
+    # The round-3 review: `is_dir()` follows a link, and buildx's walker resolves the context's root, so a tracked
+    # `web -> ../../..` would make the runner's home the build context, the GHCR login's credential included.
+    (tmp_path / "frontend" / "src").mkdir(parents=True)
+    (tmp_path / "web").symlink_to("../../..")
+    (tmp_path / "frontend" / "link").symlink_to("src")
+    (tmp_path / "alias").symlink_to("frontend")
+    workflow = wp.read_workflow("ci.yml", BUILD.format(strategy="", given=f"          context: {context}\n"))
+    problems = wp.build_input_problems([workflow], root=tmp_path)
+    assert (problems != []) == refused, (context, problems)
+
+
+@pytest.mark.parametrize(
+    "job",
+    [
+        "    permissions:\n",  # null
+        "    permissions:\n      contents: [write]\n",
+        "    permissions:\n      contents: 1\n",
+        "    permissions:\n      contents: Write\n",
+        "    permissions: Write-All\n",
+    ],
+)
+def test_permissions_that_do_not_read_as_read_or_none_fail_closed(wp, job):
+    workflow = wp.read_workflow("nightly.yml", WRITE_JOB.format(top="permissions:\n  contents: read\n", job=job))
+    assert workflow.problems == [], workflow.problems
+    assert [name for _, name, _ in wp.privileged_jobs([workflow])] == ["a"], job
+
+
 # --- This repository ------------------------------------------------------------
 
 
