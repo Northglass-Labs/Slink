@@ -372,6 +372,13 @@ and in the frontend image's build, with no install script.
   reads), and a test pins the CI step exactly, the very next after the
   install. Red, the shrinkwrap test failed; green, 341 workflow tests and
   the frontend's 61.
+- Open, for one later sweep pull request per repository (neither can land
+  without a reviewed pull request):
+  - a tracked lockfile named like `package-lock.json` in another letter case,
+    which npm on macOS would read and the check does not;
+  - a job- or workflow-level `env` (such as `NODE_OPTIONS`) or `defaults`
+    that would change how the check step runs without touching the step
+    itself.
 
 ## Next
 
