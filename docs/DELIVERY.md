@@ -34,12 +34,23 @@ secret, and of its jobs only the merge job can write.
 ## Releases
 
 `.github/workflows/release.yml` runs for a tag `vMAJOR.MINOR.PATCH` on a
-commit already in `main`, in the `release` environment. It builds both
-images, scans each with Trivy (fixable critical and high findings fail it),
-publishes them to GHCR for amd64 and arm64 with an SBOM and build-provenance
-attestation, and creates the GitHub release. No package manager or project
+commit already in `main`, in the `release` environment. For each image it:
+
+1. builds amd64 and arm64 in one build (arm64 under the QEMU emulator
+   BuildKit's own image carries) with no cache, so the build takes the
+   distribution's security updates of its day, and pushes the result, with
+   its SBOM and build provenance, to a registry of the job's own on the
+   runner;
+2. scans each platform's image there, by the build's digest, with Trivy
+   (fixable critical and high findings fail it);
+3. only then logs in to GHCR, copies that digest to the version's tag byte
+   for byte, fails unless GHCR then names the same digest, and attests it.
+
+So what is published is exactly what was scanned, on both platforms, and
+the publishing credential reaches the runner only after the build and the
+scans. Then it creates the GitHub release. No package manager or project
 code runs on the runner beside its token: the frontend's `npm ci` and build
-run inside the image build (a test holds this).
+run inside the image build (tests hold all of this).
 
 Every job of the release is privileged (each runs in the `release`
 environment, and the publishing one holds a token that can write packages,
@@ -162,8 +173,9 @@ on a conflict, and the rebase runs CI again.
 - the npm audit with `--strict`: any advisory fails, unless
   `frontend/audit-accepted.json` accepts it (below);
 - pip-audit on both Python locks;
-- both production images, built as a release builds them and scanned by
-  Trivy with the release's settings (fixable critical and high fail).
+- both production images, on amd64 and arm64: the release's own build and
+  scan steps (a test holds them the same), so a fixable critical or high
+  finding fails it, and nothing is published.
 
 A failed scheduled run emails whoever last changed its cron line. A base
 image's new CVE shows up here, not on pull requests: it arrives with no pull
@@ -179,14 +191,15 @@ security updates until a person merged the base refresh.
   locks.
 - **Images**: take Dependabot's base refresh, or refresh the digest by hand
   when the fix has shipped and the cooldown has not passed. Both images
-  also take the distribution's security updates at build time
-  (`apt-get upgrade` in the API's base stage and in the frontend's nginx
-  stage, which then runs as 101 again), so an OS package Debian has fixed
-  but the base image has not been rebuilt with is fixed in ours; the daily
-  scan builds the images afresh, so it fails only on what the distribution
-  has not fixed. On 2026-12-03 the newest bases alone left libzstd1 (high)
-  in the API and libbrotli1 (critical) and sixty highs in nginx's; with the
-  updates both images scanned clean.
+  also take the distribution's security updates at build time:
+  `apt-get upgrade` in the API's base stage (so its `development` stage,
+  built on it, runs it too) and in the frontend's nginx stage, which then
+  runs as 101 again. So an OS package Debian has fixed but the base image
+  has not been rebuilt with is fixed in ours. The release and the daily
+  audit build with no cache, so each takes the updates of its day and fails
+  only on what the distribution has not fixed. On 2026-12-03 the newest
+  bases alone left libzstd1 (high) in the API and libbrotli1 (critical) and
+  sixty highs in nginx's; with the updates both images scanned clean.
 
 ### The npm accept-list
 
@@ -311,9 +324,15 @@ install script for any other package, for a person to decide.
 - **GitHub's Python alerts read `requirements.txt`**, which lists direct
   dependencies only. The pip-audit runs on the locks cover the rest.
 - **The release workflow has not run yet** (no version tag exists).
-- **Two builds of one commit can differ in OS packages**, since each takes
-  the distribution's security updates of its day. The release records each
-  image's SBOM and build provenance.
+- **Two builds of one commit can differ in OS packages.** An uncached build
+  (the release's, the daily audit's, CI's) takes the distribution's
+  security updates of its day, and a local build that reuses a cached layer
+  may carry older ones. A release publishes only the digest it scanned, and
+  records its SBOM and build provenance.
+- **The two images publish separately.** Each is published only when both
+  of its platforms scan clean, but they are two jobs: one image can be
+  published under the version's tag while the other's scan fails. The
+  GitHub release is created only when both are published.
 - **The release's environment reviewer and tag rules are the owner's**
   ("The owner's steps for the release, once", above); until then, anyone who
   can push a `v*.*.*` tag can publish images.
