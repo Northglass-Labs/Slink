@@ -471,6 +471,37 @@ def test_every_request_of_a_run_shares_one_budget(wp):
     assert all(timeout <= wp.GITHUB_API_TIMEOUT_S for timeout in api.seen)
 
 
+def test_asks_again_without_the_token_when_github_refuses_it(wp):
+    # CI's own token was refused (403) for one public action's tag in its first run (aquasecurity/trivy-action),
+    # though GitHub answers anyone without a token. A public action needs none: a refusal that is no rate limit is
+    # asked again without it, once. A rate limit is passed on, for `retrying` to wait out.
+    calls = []
+
+    def fetch(answers):
+        def call(path, timeout, token):
+            calls.append(token)
+            return answers[token]
+
+        return call
+
+    calls.clear()
+    got = wp.github_api_once("/repos/a/b/git/ref/tags/v1.0.0", 5, token="t", fetch=fetch({"t": answer(wp, 403, {}), None: answer(wp, 200, {"ok": 1})}))
+    assert (got.status, calls) == (200, ["t", None])
+    calls.clear()
+    got = wp.github_api_once("/x", 5, token="t", fetch=fetch({"t": answer(wp, 401, {}), None: answer(wp, 404, {})}))
+    assert (got.status, calls) == (404, ["t", None])
+    for limited in (answer(wp, 403, {}, rate_limit_remaining="0"), answer(wp, 403, {}, retry_after="5"), answer(wp, 429, {})):
+        calls.clear()
+        got = wp.github_api_once("/x", 5, token="t", fetch=fetch({"t": limited}))
+        assert (got.status, calls) == (limited.status, ["t"])
+    calls.clear()
+    got = wp.github_api_once("/x", 5, token="t", fetch=fetch({"t": answer(wp, 200, {})}))
+    assert calls == ["t"]
+    calls.clear()
+    got = wp.github_api_once("/x", 5, token=None, fetch=fetch({None: answer(wp, 403, {})}))
+    assert (got.status, calls) == (403, [None])
+
+
 def test_ends_inside_the_action_tags_jobs_timeout(wp):
     assert wp.GITHUB_API_BUDGET_S + wp.GITHUB_API_TIMEOUT_S < 10 * 60
     assert not math.isinf(wp.GITHUB_API_BUDGET_S)

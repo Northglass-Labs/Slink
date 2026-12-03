@@ -13,7 +13,8 @@ advisory past its expiry is a warning, not a problem.
             none names ACTIONS_ALLOW_UNSECURE_COMMANDS. Workflows are read as
             YAML, and what YAML readers disagree on is refused outright.
   --online  The offline check, then GitHub's API (GH_TOKEN is sent when set; a
-            public action needs none): each version's tag must be its pinned
+            public action needs none, so a request whose token GitHub refuses
+            is asked again without it): each version's tag must be its pinned
             commit, an annotated tag peeled, since a fork's commit shares the
             action repository's object store and would run under its name; and
             GitHub's advisory database (reviewed, malware and unreviewed
@@ -644,9 +645,31 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirects)
 
 
-def github_api_once(path: str, timeout: float) -> Answer:
+_FROM_ENVIRONMENT = object()
+
+
+def _refused(answer: Answer) -> bool:
+    """A 401 or 403 that is no rate limit: the token itself was refused."""
+    remaining = answer.rate_limit_remaining.strip() if isinstance(answer.rate_limit_remaining, str) else ""
+    retry_after = answer.retry_after.strip() if isinstance(answer.retry_after, str) else ""
+    return answer.status in (401, 403) and remaining != "0" and retry_after == ""
+
+
+def github_api_once(path: str, timeout: float, token=_FROM_ENVIRONMENT, fetch=None) -> Answer:
+    """GET on GitHub's REST API, once, with GH_TOKEN when it is set. A token GitHub refuses (a 401 or 403 that is no
+    rate limit) is not needed for a public action, and CI's own token was refused for one organization's public tags
+    though GitHub answers anyone: such a request is asked once more without it. A rate limit is passed on as it is,
+    for `retrying` to wait out."""
+    token = os.environ.get("GH_TOKEN") if token is _FROM_ENVIRONMENT else token
+    fetch = fetch or _fetch
+    answer = fetch(path, timeout, token or None)
+    if token and _refused(answer):
+        return fetch(path, timeout, None)
+    return answer
+
+
+def _fetch(path: str, timeout: float, token) -> Answer:
     headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "workflow-pins"}
-    token = os.environ.get("GH_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(f"https://api.github.com{path}", headers=headers)
