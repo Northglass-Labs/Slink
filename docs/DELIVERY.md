@@ -20,7 +20,7 @@ push to `main`. A newer push to a pull request stops its older run; a run on
 | Frontend | `npm ci --ignore-scripts`, build, lint, tests, and the npm audit gate |
 | Production container builds | Builds the API image |
 | Deployment manifests | Renders Kustomize and Helm, and checks they fail closed; builds the frontend image |
-| Secret scan | Gitleaks (checksum-verified) over the whole history and the tree |
+| Secret scan | Gitleaks (checksum-verified) over the whole history and the tree; the history is read with no Git attributes from any place, so a `-diff` or `binary` line cannot hide a diff |
 | Action pins | Each action's tag is its pinned commit, and GitHub's advisory database has nothing for its version |
 | merge-dependabot | Runs only for Dependabot's frontend npm updates; see below |
 
