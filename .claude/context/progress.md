@@ -227,6 +227,17 @@ Fixed, test first (red: 3 failed, 42 passed; green: 318):
 - No step reads or writes the Actions cache. The daily audit's image job is
   the release's steps up to its last scan (a test holds them the same), so
   it scans both platforms too. `build-and-publish` re-pinned.
+- Round 2 (bypass review held on credential timing): trivy-action handed
+  the job's token to setup-trivy, whose checkout kept it on disk from the
+  first scan on, with Trivy on PATH for every later step. Now each scan is
+  `docker run` of `aquasec/trivy:0.70.0` pinned by digest with nothing of
+  the runner's but the host network; no workflow uses trivy-action or
+  setup-trivy (a test); before the GHCR login run only the checkout, the
+  builder, the build and the scans (a test); the registry binds
+  127.0.0.1; BuildKit is pinned (`moby/buildkit:v0.35.1` by digest, what
+  `buildx-stable-1` was). trivy-action left the pins; the hygiene test that
+  the release scans now looks for the Trivy container. Red: 2 failed, 44
+  passed; green: 319.
 - Run locally with these steps (a registry, a builder on the host network,
   Trivy 0.70.0 by digest, the publish step's own script copying to a second
   registry): both images built both platforms with no cache, all four scans

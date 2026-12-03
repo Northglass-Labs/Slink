@@ -36,21 +36,29 @@ secret, and of its jobs only the merge job can write.
 `.github/workflows/release.yml` runs for a tag `vMAJOR.MINOR.PATCH` on a
 commit already in `main`, in the `release` environment. For each image it:
 
-1. builds amd64 and arm64 in one build (arm64 under the QEMU emulator
-   BuildKit's own image carries) with no cache, so the build takes the
-   distribution's security updates of its day, and pushes the result, with
-   its SBOM and build provenance, to a registry of the job's own on the
-   runner;
-2. scans each platform's image there, by the build's digest, with Trivy
-   (fixable critical and high findings fail it);
+1. builds amd64 and arm64 in one build, with BuildKit pinned by digest
+   (arm64 under the QEMU emulator its image carries) and no cache, so the
+   build takes the distribution's security updates of its day, and pushes
+   the result, with its SBOM and build provenance, to a registry of the
+   job's own, bound to the runner's loopback;
+2. scans each platform's image there, by the build's digest, with Trivy run
+   as a container pinned by digest, given nothing of the runner's but the
+   host network to reach the registry: no file, no variable, no token. It
+   fetches its vulnerability database afresh, and a fixable critical or
+   high finding fails it;
 3. only then logs in to GHCR, copies that digest to the version's tag byte
    for byte, fails unless GHCR then names the same digest, and attests it.
 
 So what is published is exactly what was scanned, on both platforms, and
-the publishing credential reaches the runner only after the build and the
-scans. Then it creates the GitHub release. No package manager or project
-code runs on the runner beside its token: the frontend's `npm ci` and build
-run inside the image build (tests hold all of this).
+no GHCR login exists before both scans: before it run only the checkout,
+the builder, the build and the scans. (The job's own token exists from the
+start, as in every job, and the build actions are handed it by default.)
+The scanner is not `aquasecurity/trivy-action`: that hands the job's token
+to `setup-trivy`, whose checkout keeps it on disk from the first scan on,
+with Trivy on `PATH` for every later step, publishing included. Then the
+release creates the GitHub release. No package manager or project code runs
+on the runner beside its token: the frontend's `npm ci` and build run
+inside the image build (tests hold all of this).
 
 Every job of the release is privileged (each runs in the `release`
 environment, and the publishing one holds a token that can write packages,
