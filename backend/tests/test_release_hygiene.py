@@ -743,7 +743,8 @@ def test_release_requires_reviewed_main_and_emits_provenance_and_sbom():
     assert "sbom: true" in workflow
     assert "provenance: mode=max" in workflow
     assert "attest-build-provenance" in workflow
-    assert "trivy-action" in workflow
+    # The release scans what it publishes with Trivy, a container pinned by digest (test_workflows.py holds how).
+    assert re.search(r"docker run --rm --network host aquasec/trivy:\S+@sha256:[0-9a-f]{64} image .*--exit-code 1", workflow)
     assert "${{ matrix.image }}:latest" not in workflow
 
 

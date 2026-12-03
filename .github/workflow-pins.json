@@ -17,10 +17,6 @@
       "minimum": "v7.1.0"
     },
     {
-      "action": "aquasecurity/trivy-action",
-      "minimum": "v0.36.0"
-    },
-    {
       "action": "dependabot/fetch-metadata",
       "minimum": "v3.1.0"
     },
@@ -53,7 +49,7 @@
     },
     {
       "job": "release.yml build-and-publish",
-      "digest": "e65766e5a1aaea174dc2c41f299264bd26b9f4b534b93c101ce84a94a7e45bb5"
+      "digest": "a4ce9ad87c78cf73fc48589b307e392955351fe249b746d34042c8f295282098"
     },
     {
       "job": "release.yml github-release",
