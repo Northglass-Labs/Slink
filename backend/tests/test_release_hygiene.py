@@ -788,3 +788,29 @@ def test_setup_and_user_cli_do_not_put_credentials_in_argv():
     assert os.access(ROOT / "setup.sh", os.X_OK)
     assert os.access(ROOT / "scripts/backup.sh", os.X_OK)
     assert os.access(ROOT / "scripts/restore.sh", os.X_OK)
+
+
+def stage_instructions(text, stage):
+    """The instructions of one stage of a Dockerfile, as BuildKit reads them, whitespace runs as one space."""
+    instructions = [" ".join(instruction.split()) for instruction in dockerfile_instructions(text)]
+    start = next(i for i, instruction in enumerate(instructions) if re.fullmatch(rf"FROM \S+ AS {re.escape(stage)}", instruction, re.I))
+    end = next((i for i in range(start + 1, len(instructions)) if instructions[i].upper().startswith("FROM ")), len(instructions))
+    return instructions[start + 1 : end]
+
+
+UPGRADE = "RUN apt-get update && apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/*"
+
+
+def test_the_shipped_images_take_the_distributions_security_updates_and_run_unprivileged():
+    # The first scan of the images on the newest bases (2026-12-03) still failed on fixable findings in the base images'
+    # own packages, which their maintainers had not yet rebuilt with: libzstd1 in python:3.12-slim, libbrotli1 and
+    # sixty more in nginx-unprivileged's trixie image. Each build brings them to the distribution's security updates.
+    backend = (ROOT / "backend" / "Dockerfile").read_text()
+    frontend = (ROOT / "frontend" / "Dockerfile").read_text()
+    assert UPGRADE in stage_instructions(backend, "base")
+    api = stage_instructions(backend, "production")
+    assert [i for i in api if i.upper().startswith("USER ")][-1] == "USER 1000:1000"
+    web = stage_instructions(frontend, "production")
+    users = [i for i in web if i.upper().startswith("USER ")]
+    assert users == ["USER root", "USER 101:101"]
+    assert web.index("USER root") < web.index(UPGRADE) < web.index("USER 101:101")
