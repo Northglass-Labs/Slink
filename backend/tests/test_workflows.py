@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_release_hygiene import is_build_file
+
 pytestmark = pytest.mark.no_db
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -172,6 +174,42 @@ def test_what_a_pull_request_starts_names_no_secret_and_writes_only_through_the_
             permissions = job.get("permissions", workflow.value.get("permissions"))
             writes = permissions == "write-all" or (isinstance(permissions, dict) and "write" in permissions.values())
             assert writes == ((name, job_name) == ("ci.yml", "merge-dependabot")), (name, job_name)
+
+
+MATRIX_VALUE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}")
+
+
+def build_steps(flows):
+    for name, workflow in flows.items():
+        for job_name, job in workflow.value["jobs"].items():
+            for candidate in job.get("steps", []):
+                if str(candidate.get("uses", "")).startswith("docker/build-push-action@"):
+                    yield name, job_name, job, candidate.get("with") or {}
+
+
+def test_every_file_an_image_build_reads_is_one_the_mount_check_reads(flows):
+    # The mount check reads the build files the tree holds by name, and `file:` can name any file. So each file a
+    # build step names (a matrix value is read from its job's own matrix), or `<context>/Dockerfile` when it names
+    # none, must be a tracked file the check reads.
+    listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, text=True, check=True)
+    tracked = set(listed.stdout.split("\0"))
+    seen = 0
+    for name, job_name, job, given in build_steps(flows):
+
+        def values(key):
+            found = []
+            for input_name, value in given.items():
+                if str(input_name).lower() != key:
+                    continue
+                matrix = MATRIX_VALUE.fullmatch(str(value).strip())
+                found += [entry[matrix.group(1)] for entry in job["strategy"]["matrix"]["include"]] if matrix else [value]
+            return found
+
+        for path in values("file") or [f"{context}/Dockerfile" for context in values("context")]:
+            path = str(path).removeprefix("./")
+            assert is_build_file(path) and path in tracked, (name, job_name, path)
+            seen += 1
+    assert seen, "no image build found?"
 
 
 def test_check_out_without_keeping_the_token(flows):

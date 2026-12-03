@@ -268,13 +268,21 @@ def dockerfile_instructions(text):
 SECRET_MOUNT = re.compile(r"--mount[=\s]\S*?\btype=(?:secret|ssh)\b", re.I)
 
 
+BUILD_FILE = re.compile(r"(?:^|/)(?:Dockerfile|Containerfile)(?:\.[^/]*)?$|\.Dockerfile$")
+
+
+def is_build_file(name):
+    """Whether a path is named like a file an image build reads."""
+    return bool(BUILD_FILE.search(name))
+
+
 def build_files():
     """Every Dockerfile, Containerfile and *.Dockerfile the repository tracks."""
     listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, text=True, check=False)
     names = [name for name in listed.stdout.split("\0") if name] if listed.returncode == 0 and listed.stdout else [
         path.relative_to(ROOT).as_posix() for path in ROOT.rglob("*") if path.is_file() and "node_modules" not in path.parts
     ]
-    return [ROOT / name for name in names if re.search(r"(?:^|/)(?:Dockerfile|Containerfile)(?:\.[^/]*)?$|\.Dockerfile$", name)]
+    return [ROOT / name for name in names if is_build_file(name)]
 
 
 @pytest.mark.parametrize(
@@ -292,6 +300,25 @@ def build_files():
 )
 def test_the_mount_check_finds_a_secret_or_ssh_mount_however_it_is_written(text):
     assert any(SECRET_MOUNT.search(instruction) for instruction in dockerfile_instructions(text)), dockerfile_instructions(text)
+
+
+@pytest.mark.parametrize(
+    "name, build",
+    [
+        ("Dockerfile", True),
+        ("backend/Dockerfile", True),
+        ("x/dockerfile", True),  # BuildKit falls back to a lowercase dockerfile
+        ("x/DOCKERFILE.dev", True),
+        ("x/Containerfile", True),
+        ("x/app.Dockerfile", True),
+        ("x/app.dockerfile", True),
+        ("x/Dockerfile.prod", True),
+        ("x/notes.md", False),
+        ("x/MyDockerfileHelper.py", False),
+    ],
+)
+def test_a_build_file_is_named_like_one_in_any_letter_case(name, build):
+    assert is_build_file(name) == build, name
 
 
 def test_the_mount_check_passes_a_cache_mount():
