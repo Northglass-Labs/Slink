@@ -241,7 +241,7 @@ Backend tests:
 ```bash
 cd backend
 python -m venv .venv && source .venv/bin/activate
-pip install --require-hashes -r requirements-dev.lock
+pip install --require-hashes --only-binary :all: -r requirements-dev.txt
 DATABASE_URL=<dev-db> TEST_DATABASE_URL=<test-db> \
   pytest --cov=app --cov-report=term-missing --cov-fail-under=65
 ```
@@ -339,7 +339,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, the collector plug
 - **Operations:** hash-locked dependencies, digest-pinned container bases, fail-closed deployment manifests, non-root read-only runtimes, and client-encrypted backups.
 - **Fix:** the API entrypoint now applies migrations before startup, so clean Compose and Kustomize deployments have one migration owner and no first-boot race.
 - **Docs:** deployment assumptions, limitations, supported collectors, and private vulnerability reporting are documented for public release.
-- **Maintenance:** daily grouped Dependabot updates after a three-day cooldown, a CI job that merges passing patch and minor frontend updates, a daily audit of the npm packages, both Python locks and both images, action pins checked against their tags and GitHub's advisories, and a check that the Python hash locks match `requirements*.txt` (they had drifted; the backend now runs the versions it declares).
+- **Maintenance:** daily grouped Dependabot updates after a three-day cooldown, a CI job that merges passing patch and minor frontend and Python updates, a daily audit of the npm packages, both Python locks and both images, action pins checked against their tags and GitHub's advisories, and a check that the Python hash locks, compiled by pip-compile, satisfy `requirements*.in` (they had drifted; the backend now runs the versions it declares).
 
 ---
 

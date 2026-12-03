@@ -246,12 +246,39 @@ Fixed, test first (red: 3 failed, 42 passed; green: 318):
   ran with no binfmt registered on the host, so BuildKit's own emulator
   carries a whole foreign build (npm, esbuild and rolldown included).
 
+
+## Python locks by pip-compile (2026-12-03, branch `chore/pip-compile`)
+
+The second follow-up to #70 (ADR 0002): Python updates merge themselves.
+`backend/requirements*.in` (the old `requirements*.txt`) compile with
+pip-tools 7.6.1, Dependabot's, on Linux with Python 3.12, into hash locks
+`requirements*.txt` (`--allow-unsafe --generate-hashes --strip-extras`),
+seeded from the uv locks: no version moved; colorama and tzdata, Windows
+only, are not in a Linux compile. Read from dependabot-core: it recompiles
+each `.in` whose lock holds the dependency, in `-r` order, keeps the header,
+and takes Python 3.12 from it.
+
+- Every install is wheels only (`--only-binary :all:`); every locked package
+  has a cp312 wheel for Linux amd64 and arm64, and macOS arm64 (checked).
+- The merge job admits `dependabot/pip/backend/`; a Python check (gh and jq,
+  as data) holds what moved outside the trees of the declared dependencies
+  that moved (pip-compile's `# via` notes), and any file but the four
+  requirement files. Below-1.0, the label, the merge and the summary cover
+  both ecosystems; each hold step runs only for its own.
+- The pins check installs `scripts/requirements.txt` (PyYAML) alone, which
+  Dependabot proposes from `/scripts` and the merge job never merges.
+- The audit audits every compiled lock; Dependabot's pip groups hold at most
+  five each. `action-tags` and `merge-dependabot` re-pinned.
+- Tests first: red 24 failed, 5 errors, 151 passed.
+
+
 ## Next
 
-- #70 merged. Review, then merge #77, the base images (a maintainer's call);
-  Dependabot then closes #66 and #71, whose digests it carries. The Audit
-  workflow, run on its branch, passed with both images scanned.
-- Move Python to a layout Dependabot can compile (pip-compile), so Python
-  updates merge themselves: the next pull request.
+- #77 merged as `0345a93`, and #78 and #80 after it. Review, then merge the
+  pip-compile pull request, #79 (a maintainer's call). Dependabot then
+  rebases or replaces its open pip pull request (#75) in the new layout.
+- Then a follow-up with the reviewers' residuals: Trivy's version, the image
+  pins Dependabot cannot see, the lock parser's line separators, pip-audit
+  in an environment of its own, and the correctness review's test gaps.
 - Stale branches from merged or closed pull requests remain on GitHub; the
   maintainers decide whether to delete them.

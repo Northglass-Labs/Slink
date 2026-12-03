@@ -28,10 +28,10 @@ rest of the repository.
 
 | Path | What it holds |
 |---|---|
-| `backend/` | FastAPI app (`app/`), Alembic migrations, tests, `requirements*.txt` and their hash locks |
+| `backend/` | FastAPI app (`app/`), Alembic migrations, tests, `requirements*.in` and the hash locks pip-compile makes of them (`requirements*.txt`) |
 | `frontend/` | React app (`src/`), its tests, and `scripts/` for the npm audit and install-script checks |
 | `deploy/` | Kustomize and Helm manifests |
-| `scripts/` | Backup and restore, and `workflow_pins.py` (the action pins check) |
+| `scripts/` | Backup and restore, and `workflow_pins.py` (the action pins check) with its own hash lock |
 | `.github/` | CI, the daily audit, the release, Dependabot, and `workflow-pins.json` |
 
 ## Commands
@@ -39,11 +39,11 @@ rest of the repository.
 ```bash
 # Backend (needs a PostgreSQL test database; see CONTRIBUTING.md)
 cd backend
-pip install --require-hashes -r requirements-dev.lock
+pip install --require-hashes --only-binary :all: -r requirements-dev.txt
 pytest -q --cov=app --cov-fail-under=65
 ruff check app tests
 bandit -q -r app -ll
-pip-audit --strict --disable-pip --require-hashes -r requirements.lock
+pip-audit --strict --disable-pip --require-hashes -r requirements.txt
 
 # Frontend
 cd frontend
@@ -64,9 +64,11 @@ python scripts/workflow_pins.py
   commit messages or pull request text. The project's contact is
   `hello@northglass.io`. A test checks every tracked Markdown file for local
   paths, private network addresses and names, and mail addresses.
-- **Python dependencies:** edit `requirements*.txt` and regenerate both hash
-  locks in the same commit (CONTRIBUTING.md, "Dependency locks"). CI fails
-  when a lock does not satisfy its requirements.
+- **Python dependencies:** edit `requirements*.in` and compile both hash
+  locks (`requirements*.txt`) with pip-compile in the same commit
+  (CONTRIBUTING.md, "Dependency locks"), as Dependabot does. CI fails when a
+  lock does not satisfy its sources. Installs are wheels only
+  (`--only-binary :all:`).
 - **npm dependencies:** install with `npm ci --ignore-scripts`. A new package
   that declares an install script fails a test until a person decides.
 - **Workflows:** pin every action to a commit with its full version in a
