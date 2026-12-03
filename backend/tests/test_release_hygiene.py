@@ -460,6 +460,26 @@ def test_the_mount_check_passes_a_literal_cache_bind_or_tmpfs_mount(text):
     assert not any(mount_problems(instruction) for instruction in dockerfile_instructions(text))
 
 
+@pytest.mark.parametrize(
+    "mount",
+    [
+        "type=cache,target=/root/$A",
+        "type=cache,target=/root/${A}",
+        'type=cache,target="/root/x"',
+        "type=cache,target='/root/x'",
+        "type=cache,target=/root/`x`",
+        "type=cache,target=/root/x\\y",
+        "type=cache,id=$ID,target=/root/.npm",
+    ],
+)
+def test_the_character_ban_alone_refuses_a_cache_mount_with_a_dollar_quote_backtick_or_backslash(mount):
+    # The correctness delta: every earlier case met the literal-type check first. Each of these has one literal type,
+    # cache, so only the character ban refuses it.
+    problems = mount_problems(f"RUN --mount={mount} npm ci")
+    assert problems != [], mount
+    assert all("only letters, digits" in problem for problem in problems), problems
+
+
 def test_no_build_file_mounts_anything_but_a_literal_cache_bind_or_tmpfs():
     # The #70 review passed the release's token into the image build with RUN --mount=type=Secret, and its third round
     # with an ARG and a quoted type.
@@ -514,6 +534,29 @@ def test_a_syntax_line_names_docker_dockerfile_pinned_by_digest_or_fails(line):
 )
 def test_a_syntax_line_pinned_by_digest_passes(line):
     assert syntax_problems(f"{line}\nFROM x\n") == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # The correctness delta: BuildKit's DetectSyntax drops a byte-order mark (and a #! line) before it reads the
+        # directives, so this names a frontend; it also reads `//` as the comment.
+        chr(0xFEFF) + "# syntax=evil/frontend\nFROM x\n",
+        chr(0xFEFF) + "#syntax=docker/dockerfile:1\nFROM x\n",
+        "// syntax=evil/frontend\nFROM x\n",
+        chr(0xFEFF) + "// syntax=evil/frontend\nFROM x\n",
+        "#!/usr/bin/env docker\n# syntax=evil/frontend\nFROM x\n",
+        "   # syntax=evil/frontend\nFROM x\n",  # not read by BuildKit with leading spaces, but refused all the same
+        "# syntax=evil/frontend\r\nFROM x\r\n",
+    ],
+)
+def test_a_syntax_line_is_read_as_buildkit_reads_it(text):
+    assert syntax_problems(text) != [], repr(text[:40])
+
+
+def test_a_syntax_line_after_a_byte_order_mark_or_with_slashes_pinned_by_digest_passes():
+    assert syntax_problems(chr(0xFEFF) + f"# syntax=docker/dockerfile:1.7@sha256:{DIGEST}\nFROM x\n") == []
+    assert syntax_problems(f"// syntax=docker/dockerfile:1.7@sha256:{DIGEST}\nFROM x\n") == []
 
 
 def test_no_build_file_names_a_frontend_but_docker_dockerfile_pinned_by_digest():
