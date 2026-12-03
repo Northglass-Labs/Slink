@@ -360,6 +360,59 @@ def test_the_mount_check_refuses_every_mount_but_a_literal_cache_bind_or_tmpfs(t
 @pytest.mark.parametrize(
     "text",
     [
+        # The final bypass review: BuildKit strips the escape character and appends the next line with nothing
+        # inserted, skips empty and comment lines inside an instruction, and its mount parser keeps the last type.
+        "FROM x\nRUN --mount=type=cache,target=/root/.npm,\\\ntype=secret,id=t npm run build\n",
+        "FROM x\nRUN --mount=type=cache,target=/root/.npm,\\\n\ntype=secret,id=t npm run build\n",
+        "FROM x\nRUN --mount=type=cache,target=/root/.npm,\\\n   \t\ntype=secret,id=t npm run build\n",
+        "FROM x\nRUN --mount=type=cache,target=/root/.npm,\\\n  # a comment\ntype=secret,id=t npm run build\n",
+        "FROM x\r\nRUN --mount=type=cache,target=/root/.npm,\\\r\n\r\ntype=secret,id=t npm run build\r\n",
+        "FROM x\nRUN --mount=type=cache,target=/root/.npm,\\  \t\ntype=secret,id=t npm run build\n",
+        "# escape=`\nFROM x\nRUN --mount=type=cache,target=/root/.npm,`\n\ntype=secret,id=t npm run build\n",
+    ],
+)
+def test_the_mount_check_joins_continuation_lines_as_buildkit_does(text):
+    assert any(mount_problems(instruction) for instruction in dockerfile_instructions(text)), dockerfile_instructions(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # BuildKit ends a line only at a newline, and a flag's word only at its own whitespace: these are one line and
+        # one mount option to it, and were two, or a shorter option, to the check.
+        "FROM x\nRUN --mount=type=cache,target=/x\x1c,type=secret,id=t cat\n",
+        "FROM x\nRUN --mount=type=cache,target=/x\x85,type=secret,id=t cat\n",
+        "FROM x\nRUN --mount=type=cache,target=/x\x0b,type=secret,id=t cat\n",
+        "FROM x\nRUN --mount=type=cache,target=/x\xa0,type=secret,id=t cat\n",
+    ],
+)
+def test_the_mount_check_reads_lines_and_options_as_buildkit_does(text):
+    assert any(mount_problems(instruction) for instruction in dockerfile_instructions(text)), dockerfile_instructions(text)
+
+
+def test_a_byte_order_mark_does_not_hide_the_escape_directive():
+    text = chr(0xFEFF) + "# escape=`\nFROM x\nRUN --mount=type=cache,target=/x,`\ntype=secret,id=t cat\n"
+    assert any(mount_problems(instruction) for instruction in dockerfile_instructions(text)), dockerfile_instructions(text)
+
+
+def test_continuation_lines_keep_their_leading_whitespace_as_buildkit_does():
+    # The next line's own spaces end the mount's word, so what follows is the command, not more options.
+    text = "FROM x\nRUN --mount=type=cache,target=/root/.npm \\\n    npm ci\n"
+    assert dockerfile_instructions(text) == ["FROM x", "RUN --mount=type=cache,target=/root/.npm     npm ci"]
+    assert not any(mount_problems(instruction) for instruction in dockerfile_instructions(text))
+
+
+def test_parser_directives_end_at_the_first_line_that_is_not_one():
+    # BuildKit reads directives only at the top, until a line that is not one: after a blank line, or after an
+    # unknown directive, `# escape=` is a comment, and the escape character stays a backslash.
+    for text in ("\n# escape=`\nFROM x\nRUN a \\\n  b\n", "# unknown=1\n# escape=`\nFROM x\nRUN a \\\n  b\n"):
+        assert dockerfile_instructions(text)[-1] == "RUN a   b", text
+    assert dockerfile_instructions("# syntax=x\n# escape=`\nFROM x\nRUN a `\n  b\n")[-1] == "RUN a   b"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
         "FROM x\nRUN --mount=type=cache,target=/root/.npm npm ci\n",
         "FROM x\nRUN --mount=type=bind,source=package.json,target=/app/package.json npm ci\n",
         "FROM x\nRUN --mount=type=tmpfs,target=/tmp make\n",
