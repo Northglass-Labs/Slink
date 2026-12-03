@@ -178,7 +178,15 @@ security updates until a person merged the base refresh.
 - **Python**: raise the version in `requirements*.txt` and regenerate both
   locks.
 - **Images**: take Dependabot's base refresh, or refresh the digest by hand
-  when the fix has shipped and the cooldown has not passed.
+  when the fix has shipped and the cooldown has not passed. Both images
+  also take the distribution's security updates at build time
+  (`apt-get upgrade` in the API's base stage and in the frontend's nginx
+  stage, which then runs as 101 again), so an OS package Debian has fixed
+  but the base image has not been rebuilt with is fixed in ours; the daily
+  scan builds the images afresh, so it fails only on what the distribution
+  has not fixed. On 2026-12-03 the newest bases alone left libzstd1 (high)
+  in the API and libbrotli1 (critical) and sixty highs in nginx's; with the
+  updates both images scanned clean.
 
 ### The npm accept-list
 
@@ -303,6 +311,9 @@ install script for any other package, for a person to decide.
 - **GitHub's Python alerts read `requirements.txt`**, which lists direct
   dependencies only. The pip-audit runs on the locks cover the rest.
 - **The release workflow has not run yet** (no version tag exists).
+- **Two builds of one commit can differ in OS packages**, since each takes
+  the distribution's security updates of its day. The release records each
+  image's SBOM and build provenance.
 - **The release's environment reviewer and tag rules are the owner's**
   ("The owner's steps for the release, once", above); until then, anyone who
   can push a `v*.*.*` tag can publish images.

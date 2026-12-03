@@ -195,6 +195,18 @@ first (red: 24 failed, 262 passed; green: 286):
   and reads both comments); red 5 failed, 116 passed; green 315. Tests where
   the character ban alone refuses a cache mount (shown to fail without it).
 
+## Base images (2026-12-03, branch `chore/base-images`)
+
+#70 merged as `69ba826`. The first follow-up: the daily audit's image scans.
+Scanned locally as the release scans (Trivy 0.70.0, fixable critical and
+high): the newest bases alone (python:3.12-slim 5b5fe80, #71's digest;
+nginx-unprivileged 1.31.7-trixie, #66's) still left libzstd1 (high) in the
+API and libbrotli1 (critical) and sixty highs in the frontend, all fixed in
+Debian's security updates but not yet in the base images. Both images now
+take those updates at build (`apt-get upgrade`), and both scan clean. Test
+first (red on the old Dockerfiles; green: 316). #66 and #71 are superseded
+by the same digests; Dependabot closes them once main has them.
+
 ## Next
 
 - Review, then merge pull request #70 (a maintainer's call).
