@@ -1344,7 +1344,7 @@ def watched_images():
 
 def test_every_image_a_workflow_or_manifest_runs_is_one_dependabot_watches(dependabot):
     # The reviewers' residual: Dependabot reads a Dockerfile's FROM lines, not an image a workflow names as a service,
-    # a builder option or in `docker run` (Trivy, BuildKit, the release's registry, CI's PostgreSQL), nor one a
+    # a builder option or in `docker run` (Trivy, BuildKit, the release's registry, CI's Helm and PostgreSQL), nor one a
     # Kubernetes manifest runs, so those pins would never move. .github/images/Dockerfile names each, and nothing
     # builds it; Dependabot proposes each new tag and digest there daily, and this fails that pull request until every
     # workflow and manifest names the same, which a person moves after review (re-pinning the release job).
@@ -1357,7 +1357,7 @@ def test_every_image_a_workflow_or_manifest_runs_is_one_dependabot_watches(depen
             used.add(match["name"])
             assert watched.get(match["name"]) == match.group(0), (path.relative_to(ROOT).as_posix(), match.group(0))
     # Nothing named there that nothing runs, so a stale line cannot pass for a watched pin.
-    assert sorted(watched) == sorted(used) == ["aquasec/trivy", "moby/buildkit", "postgres", "registry"]
+    assert sorted(watched) == sorted(used) == ["alpine/helm", "aquasec/trivy", "moby/buildkit", "postgres", "registry"]
 
 
 @pytest.mark.parametrize(

@@ -177,3 +177,15 @@ refuses a cache mount (`$A`, quotes, a backtick, a backslash).
   with pip-tools, or a `uv.lock` project). It would let Python updates merge
   themselves, but changes how contributors lock dependencies and how the
   images install them; left as a separate decision.
+
+## Amendments
+
+- **2026-12-03, the reviewers' residuals.** Images named where Dependabot
+  cannot read them (Trivy, BuildKit, the release's registry, CI's Helm and
+  PostgreSQL, the last also in `deploy/k8s`) are named again in
+  `.github/images/Dockerfile`, which nothing builds and Dependabot's docker
+  entry watches; a test holds every workflow and manifest to it, so each
+  proposal fails CI until a person moves them. Chosen over a check in the
+  daily audit and a monthly bump by hand: `docs/DELIVERY.md`, "Images the
+  workflows run". pip-audit has since left the development lock for a lock
+  and an environment of its own (ADR 0002, "Amendments").
