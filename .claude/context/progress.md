@@ -311,16 +311,43 @@ vulnerability in any of the four locks; the new development lock installs
 in a fresh environment, `pip check` passes, and all 790 backend tests
 collect.
 
+## Compose's PostgreSQL (2026-12-03, branch `fix/compose-postgres`)
+
+#63, a grouped Dependabot Compose update ("2 updates": an nginx patch and
+PostgreSQL 16 to 19), merged by hand on 2026-11-27, moved Compose's
+database to `postgres:19-alpine`. PostgreSQL 18 and later images refuse a
+mount at `/var/lib/postgresql/data`, which is where Compose mounts its data,
+so `docker compose up` could not start the database from then on (run with
+the pinned 19 image and that mount, it exits with the image's "in 18+ ..."
+error). No release was tagged, so no Compose install has a 19 data
+directory. The merge job did not merge it: it came later (#70), and takes
+only frontend npm and backend pip branches.
+
+- Compose runs `postgres:16-alpine` by the digest CI's service and
+  `deploy/k8s` run, which `.github/images/Dockerfile` names; a test holds
+  Compose to it, and Dependabot's Compose entry ignores postgres, so it
+  moves from `/.github/images` alone.
+- Dependabot's Compose group takes minor and patch updates only, so a
+  major comes in a pull request of its own.
+- CI's `compose` job starts the database from `docker-compose.yml` and
+  waits for its healthcheck (`docker compose up --detach --wait`), with a
+  read-only token, no secret and the backend job's test-only values; the
+  merge job needs it, and is re-pinned.
+- Checked locally: the pinned 16 image starts with Compose's mount, creates
+  the `slink` database and passes `pg_isready`. Tests first: red 3 failed,
+  1 passed; green 366.
+- #85's correctness should-fixes, folded in: a test that the Python check
+  reads a CRLF lock and refuses `\r\r\n` (it fails with the strip removed or
+  made greedy); AGENTS.md's command blocks each start from the repository
+  root; Dependabot passes `--allow-unsafe` only to a lock that pins pip,
+  setuptools or distribute, which only the auditor's lock does, and what
+  that leaves to a person (ADR 0002); GHSA-mcj4-mphf-j9ff is a path
+  traversal. Green: 367.
+
 ## Next
 
-- #81 (pip-compile) merged as `4109363`; #79 closed as superseded.
-- Review, then merge, the review-residuals pull request (a maintainers'
-  call). Each image proposal from `/.github/images` then waits for a person
-  to move the workflows and manifests and re-pin the release job.
-- Then the command check for `frontend/`, with the bypass review's later
-  findings from the start: names as macOS and npm read them, every name an
-  entry goes by an owner, and the check run with `node` before npm.
-- Compose runs PostgreSQL 19 while CI tests 16 and `deploy/k8s` ships 16:
-  the maintainers decide which one the others follow.
+- #85 (the reviewers' residuals) merged as `1fc7fbe`. This pull request
+  is in review; then #86 (the command check), rebased onto main and
+  re-pinned on a fresh branch, since both change the merge job's pin.
 - Stale branches from merged or closed pull requests remain on GitHub; the
   maintainers decide whether to delete them.

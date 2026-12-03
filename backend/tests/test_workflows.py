@@ -833,6 +833,20 @@ def test_fails_on_a_line_break_jq_does_not_split_on_but_pips_reader_does(python_
 
 
 @requires_jq
+def test_reads_a_lock_with_crlf_line_endings_but_refuses_a_second_carriage_return(python_check):
+    # The correctness review of #85: jq's split("\n") leaves a CRLF lock's \r at the end of each line, which the check
+    # strips, one only, before it looks for a break pip would split on. A lock written with CRLF reads as the same pins;
+    # "\r\r\n" leaves a \r that pip's splitlines() reads as a line of its own, so it fails.
+    shipped, development = python_locks()
+    crlf = (shipped.replace("\n", "\r\n"), development.replace("\n", "\r\n"))
+    assert python_check.between((shipped, development), crlf) == "held=\n"
+    assert python_check.between(crlf, crlf) == "held=\n"
+    doubled = shipped.replace("idna==3.11 \\\n", "idna==3.11 \\\r\r\n", 1)
+    assert doubled != shipped
+    assert python_check.between((shipped, development), (doubled, development)).startswith("failed")
+
+
+@requires_jq
 def test_fails_on_an_index_option_at_the_top_of_a_lock(python_check):
     shipped, development = python_locks()
     for option in ("--index-url https://example.test/simple", "--extra-index-url https://example.test/simple", "-i https://example.test/simple"):
@@ -1160,8 +1174,8 @@ def test_the_release_publishes_the_digest_it_scanned_on_both_platforms_from_one_
     assert found and all(found), [scan.get("run") for scan in scans]
     assert [match["platform"] for match in found] == given["platforms"].split(",")
     assert len({match["image"] for match in found}) == 1
-    # 0.72.0 at least: 0.70.0 had GHSA-mcj4-mphf-j9ff (high: a crafted database could fake a pass, fixed in 0.71.1),
-    # GHSA-q3fv-x8vg-qqm4 and GHSA-8rc5-4fr6-64pw.
+    # 0.72.0 at least: 0.70.0 had GHSA-mcj4-mphf-j9ff (high: a path traversal through a crafted database or another
+    # artifact Trivy downloads, fixed in 0.71.1), GHSA-q3fv-x8vg-qqm4 and GHSA-8rc5-4fr6-64pw.
     assert tuple(int(part) for part in found[0]["version"].split(".")) >= (0, 72, 0), found[0]["version"]
     for scan in scans:
         assert scan["env"] == {"IMAGE": SCANNED}
@@ -1322,6 +1336,11 @@ def test_dependabot_keeps_the_holds_ci_depends_on(dependabot):
     assert update_for(dependabot, "docker", "/.github/images")["ignore"] == [
         {"dependency-name": "postgres", "update-types": ["version-update:semver-major"]}
     ]
+    # Compose's PostgreSQL moves with CI's and deploy/k8s's, from /.github/images alone, and any other Compose image's
+    # major comes in a pull request of its own: #63 grouped PostgreSQL 16 to 19 with an nginx patch as "2 updates".
+    compose = update_for(dependabot, "docker-compose", "/")
+    assert compose["ignore"] == [{"dependency-name": "postgres"}]
+    assert compose["groups"] == {"images": {"patterns": ["*"], "update-types": ["minor", "patch"]}}
 
 
 # Any image named with a tag and a digest: a service, a builder option, a `docker run`, a manifest's container.
@@ -1358,6 +1377,37 @@ def test_every_image_a_workflow_or_manifest_runs_is_one_dependabot_watches(depen
             assert watched.get(match["name"]) == match.group(0), (path.relative_to(ROOT).as_posix(), match.group(0))
     # Nothing named there that nothing runs, so a stale line cannot pass for a watched pin.
     assert sorted(watched) == sorted(used) == ["alpine/helm", "aquasec/trivy", "moby/buildkit", "postgres", "registry"]
+
+
+def test_compose_runs_the_postgresql_that_ci_tests_and_deploy_k8s_ships():
+    # #63 moved Compose's database from postgres:16-alpine to postgres:19-alpine, which refuses Compose's data mount at
+    # /var/lib/postgresql/data (18 and later want /var/lib/postgresql), so `docker compose up` could not start it for a
+    # week. Compose runs the PostgreSQL that .github/images/Dockerfile names, which CI's service and deploy/k8s run.
+    found = [
+        match.group(0)
+        for name in ("docker-compose.yml", "docker-compose.prod.yml")
+        for match in PINNED_IMAGE.finditer((ROOT / name).read_text())
+        if match["name"] == "postgres"
+    ]
+    assert found == [watched_images()["postgres"]]
+
+
+def test_ci_starts_composes_database_and_waits_for_its_healthcheck(flows):
+    # Compose was not tested at all, and a `docker compose up` that could not start its database (#63) went unnoticed for
+    # a week. This job starts the database as docker-compose.yml describes it (its image, its data mount, its
+    # healthcheck) and waits until the healthcheck passes: a read-only token, no secret, and test-only values for the
+    # two variables Compose requires before it starts anything.
+    job = job_of(flows, "ci.yml", "compose")
+    assert job["runs-on"] == "ubuntu-latest"
+    assert job["permissions"] == {"contents": "read"}
+    assert int(job["timeout-minutes"]) <= 10
+    assert sorted(job["env"]) == ["DATABASE_URL", "POSTGRES_PASSWORD"]
+    assert all("test-only" in value for value in job["env"].values())
+    steps = job["steps"]
+    assert steps[0]["uses"].startswith("actions/checkout@")
+    runs = [candidate["run"].strip() for candidate in steps if "run" in candidate]
+    assert runs[0] == "docker compose up --detach --wait --wait-timeout 90 db"
+    assert "secrets." not in json.dumps(job)
 
 
 @pytest.mark.parametrize(

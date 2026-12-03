@@ -1,7 +1,8 @@
 # The images the workflows and the Kubernetes manifests run where Dependabot
 # cannot read them: Trivy and BuildKit (the release and the daily audit), the
 # release's own registry (a service there), Helm (CI's chart check) and
-# PostgreSQL (CI's service and deploy/k8s). Nothing builds this file. Dependabot's docker entry for this
+# PostgreSQL (CI's service and deploy/k8s, and Compose, held to the same by a
+# test). Nothing builds this file. Dependabot's docker entry for this
 # directory proposes each new tag and digest; a test
 # (backend/tests/test_workflows.py) fails that pull request until every
 # workflow and manifest names the same, which a person moves after review

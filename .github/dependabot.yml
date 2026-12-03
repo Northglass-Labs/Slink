@@ -198,6 +198,13 @@ updates:
     cooldown:
       default-days: 3
     open-pull-requests-limit: 5
+    # A major comes in a pull request of its own: #63 grouped PostgreSQL 16
+    # to 19 with an nginx patch as "2 updates".
     groups:
       images:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
+    # PostgreSQL moves with CI's service and deploy/k8s, from /.github/images
+    # (above), where a test holds Compose's to the same tag and digest.
+    ignore:
+      - dependency-name: postgres

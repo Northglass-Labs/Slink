@@ -227,6 +227,30 @@ jobs:
 
   # Its id is not `secrets`: the pins check reads any value naming secrets as a
   # job that can see one, and the merge job's needs would name it.
+  # The local stack's database as `docker compose up` starts it: its image,
+  # its data mount and its healthcheck, from docker-compose.yml. #63 moved it
+  # to an image that refuses that mount, and nothing noticed for a week.
+  compose:
+    name: Compose starts its database
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    # Compose requires both before it starts anything: test-only values, the
+    # backend job's own.
+    env:
+      POSTGRES_PASSWORD: test-only-password # gitleaks:allow (fake, CI-only)
+      DATABASE_URL: postgresql+asyncpg://slink:test-only-password@db:5432/slink # gitleaks:allow (fake, CI-only)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start the database and wait for its healthcheck
+        run: docker compose up --detach --wait --wait-timeout 90 db
+      - name: Show the database's log
+        if: always()
+        run: docker compose logs db
+
   secret-scan:
     name: Secret scan (Git history and current tree)
     runs-on: ubuntu-latest
@@ -350,7 +374,7 @@ jobs:
   # review too (docs/DELIVERY.md). Nothing is released by a merge: a person
   # tags a release.
   merge-dependabot:
-    needs: [backend, frontend, containers, deployment-render, secret-scan, action-tags]
+    needs: [backend, frontend, containers, deployment-render, compose, secret-scan, action-tags]
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.user.login == 'dependabot[bot]' &&

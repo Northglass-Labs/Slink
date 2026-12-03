@@ -20,6 +20,7 @@ push to `main`. A newer push to a pull request stops its older run; a run on
 | Frontend | `npm ci --ignore-scripts`, build, lint, tests, and the npm audit gate |
 | Production container builds | Builds the API image |
 | Deployment manifests | Renders Kustomize and Helm, and checks they fail closed; builds the frontend image |
+| Compose | Starts the local stack's database from `docker-compose.yml` (its image, data mount and healthcheck) and waits until the healthcheck passes |
 | Secret scan | Gitleaks (checksum-verified) over the whole history and the tree. The history is read with no Git attributes from any place, so a `-diff` or `binary` line cannot hide a diff. On a pull request both scans take `.gitleaks.toml` and `.gitleaksignore` from the base, and every scan ignores `gitleaks:allow` comments, so a change cannot allowlist its own secret. A reviewed finding's entry goes in `.gitleaksignore` through a pull request of its own, merged first |
 | Action pins | Each action's tag is its pinned commit, and GitHub's advisory database has nothing for its version |
 | merge-dependabot | Runs only for Dependabot's frontend npm and backend pip updates; see below |
@@ -114,7 +115,10 @@ toolchain, test tools, lint, types, React, data libraries, and a catch-all),
 at most five of today's dependencies each, so a pull request's description
 stays under GitHub's 65,536-character cut; majors come together. Python's
 come the same way (web, data, clients, auth, tests, checks, and a
-catch-all). For pip, Dependabot edits `requirements*.in` and compiles both
+catch-all). Compose's images come grouped, minor and patch only, so a major
+comes in a pull request of its own (#63 hid PostgreSQL 16 to 19 in a group
+with an nginx patch), and its PostgreSQL moves only from `/.github/images`
+(below). For pip, Dependabot edits `requirements*.in` and compiles both
 locks again ("Python hash locks", below).
 
 ### What merges by itself
@@ -164,7 +168,7 @@ tree CI passed, and the daily audit runs on `main` the next morning.
 | Update | Why it waits | What to do |
 |---|---|---|
 | pip (`/scripts`) | The scripts' own locks: the pins check's runs in the job that checks every workflow, and the auditor's decides what an advisory is | Review the PyYAML or pip-audit change; merge |
-| Dockerfile or Compose images | CI builds the images but never runs them, and Compose is not tested at all | Review; run the Audit workflow on the branch (Actions, "Run workflow") to scan the images; merge |
+| Dockerfile or Compose images | CI builds the images but never runs them, and of Compose it starts only the database | Review; run the Audit workflow on the branch (Actions, "Run workflow") to scan the images; merge |
 | The images the workflows and manifests run (`/.github/images`) | CI fails it until every workflow and manifest names the proposed tag and digest ("Images the workflows run", below) | Read the release notes; move each reference; re-pin the release job; merge |
 | GitHub Actions | The merge job runs the pull request's own copy of the workflow | Review the action's changes; the Action pins job checks the new tag and its advisories |
 | Labelled `daily-run` | It moves the build toolchain, what that runs, an indirect package (npm or Python), or a file beside its package files | The maintainers' daily maintenance run, or a person, reviews the lock diff and merges |
@@ -179,9 +183,10 @@ on a conflict, and the rebase runs CI again.
 Some images are named where Dependabot cannot read them: Trivy and BuildKit
 (the release and the daily audit), the release's own registry (a service
 there), Helm (CI's chart check) and PostgreSQL (CI's service and
-`deploy/k8s`). `.github/images/Dockerfile`, which nothing builds, names each
-with its tag and digest, and Dependabot's docker entry for that directory
-proposes each new release, and each new digest of a moving tag such as
+`deploy/k8s`; a test holds Compose's to the same, and Dependabot's Compose
+entry leaves it alone). `.github/images/Dockerfile`, which nothing builds,
+names each with its tag and digest, and Dependabot's docker entry for that
+directory proposes each new release, and each new digest of a moving tag such as
 `registry:3`, daily after the cooldown. A test
 (`backend/tests/test_workflows.py`) holds every image a workflow or a
 `deploy/` manifest pins by tag and digest to that file, and fails when the
@@ -369,7 +374,9 @@ tools), and installs the hash locks `pip-compile` makes of them,
 the command, pip-compile with `--allow-unsafe --generate-hashes
 --strip-extras` for Python 3.12; Dependabot keeps that header, reads the
 Python version from it, and compiles both locks again on its pull requests
-with the same options. Tests fail when a lock does not satisfy its sources,
+with the same options, except `--allow-unsafe`, which it passes only to a
+lock that pins pip, setuptools or distribute (ADR 0002 says what that
+leaves to a person). Tests fail when a lock does not satisfy its sources,
 leaves a package without hashes, names an index, or when the development lock
 pins a package the image ships at a different version, since CI would then
 test one version and the image ship another.
