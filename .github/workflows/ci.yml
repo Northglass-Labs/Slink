@@ -232,8 +232,6 @@ jobs:
           target: production
           push: false
 
-  # Its id is not `secrets`: the pins check reads any value naming secrets as a
-  # job that can see one, and the merge job's needs would name it.
   # The local stack's database as `docker compose up` starts it: its image,
   # its data mount and its healthcheck, from docker-compose.yml. #63 moved it
   # to an image that refuses that mount, and nothing noticed for a week.
@@ -258,6 +256,8 @@ jobs:
         if: always()
         run: docker compose logs db
 
+  # Its id is not `secrets`: the pins check reads any value naming secrets as a
+  # job that can see one, and the merge job's needs would name it.
   secret-scan:
     name: Secret scan (Git history and current tree)
     runs-on: ubuntu-latest
