@@ -17,7 +17,7 @@ push to `main`. A newer push to a pull request stops its older run; a run on
 | Job | What it checks |
 |---|---|
 | Backend | pip-audit on the production lock, from a lock and an environment of its own, before anything else is installed; then the development hash lock (wheels only), pytest with 65% coverage against PostgreSQL 16, Ruff, Bandit and `pip check` |
-| Frontend | `npm ci --ignore-scripts`, build, lint, tests, and the npm audit gate |
+| Frontend | `npm ci --ignore-scripts`, then the commands check with `node` before npm runs anything, then build, lint, tests, and the npm audit gate |
 | Production container builds | Builds the API image |
 | Deployment manifests | Renders Kustomize and Helm, and checks they fail closed; builds the frontend image |
 | Compose | Starts the local stack's database from `docker-compose.yml` (its image, data mount and healthcheck) and waits until the healthcheck passes |
@@ -140,8 +140,9 @@ CI's `merge-dependabot` job merges a pull request only when all of these hold:
    every image build; Vite, its React and Tailwind plugins, Rolldown,
    esbuild, Rollup, Tailwind), nothing those run (their dependencies and
    peers, read from the lockfiles before and after), no indirect package,
-   and no file but `frontend/package.json` and `frontend/package-lock.json`.
-   Such an update is labelled `daily-run`. The image build loads nothing
+   no package whose `bin` it adds or changes, at any depth ("Commands
+   packages install", below), and no file but `frontend/package.json` and
+   `frontend/package-lock.json`. Such an update is labelled `daily-run`. The image build loads nothing
    else: `vite.config.ts` imports only held packages (a test holds it), and
    Vitest's settings live in `vitest.config.ts`, which the build never reads.
    For Python: it moves no indirect package, which is anything that moved
@@ -171,7 +172,7 @@ tree CI passed, and the daily audit runs on `main` the next morning.
 | Dockerfile or Compose images | CI builds the images but never runs them, and of Compose it starts only the database | Review; run the Audit workflow on the branch (Actions, "Run workflow") to scan the images; merge |
 | The images the workflows and manifests run (`/.github/images`) | CI fails it until every workflow and manifest names the proposed tag and digest ("Images the workflows run", below) | Read the release notes; move each reference; re-pin the release job; merge |
 | GitHub Actions | The merge job runs the pull request's own copy of the workflow | Review the action's changes; the Action pins job checks the new tag and its advisories |
-| Labelled `daily-run` | It moves the build toolchain, what that runs, an indirect package (npm or Python), or a file beside its package files | The maintainers' daily maintenance run, or a person, reviews the lock diff and merges |
+| Labelled `daily-run` | It moves the build toolchain, what that runs, a new or changed command, an indirect package (npm or Python), or a file beside its package files | The maintainers' daily maintenance run, or a person, reviews the lock diff and merges |
 | Majors, below 1.0, maintainers changed, description cut short | Each needs reading | Review and merge |
 
 When the merge job's summary says `main` moved since the checks ran, comment
@@ -400,6 +401,39 @@ Python's counterpart is wheels only: CI, the daily audit and the API image
 install with `--only-binary :all:`, and pip unpacks a wheel without running
 anything of the package. A release that ships only a source distribution
 fails CI, for a person to decide.
+
+## Commands packages install
+
+A package needs no install script to run in the build: npm links each
+package's `bin` into `node_modules/.bin` and puts that folder first on `PATH`
+for every npm script, so a dependency whose only feature is
+`bin: { node: "shim.sh" }` would run in Node's place during `npm run build`
+(`tsc -b && vite build`), in CI and in the frontend image's build.
+`frontend/scripts/commands.mjs` (with its tests in
+`frontend/scripts/test/commands.test.mjs`) fails CI when any tracked
+lockfile's entry, at any depth, installs:
+
+- `node`, `nodejs`, `npm`, `npx`, `pnpm`, `yarn`, `corepack`, `sh`, `bash`,
+  `zsh`, `dash`, `env`, `git`, `python`, `python3` or `pip`, which no
+  package here owns; or
+- a command the frontend's toolchain runs, from a package that is not its
+  known owner in `frontend/scripts/command-owners.json`: `eslint`,
+  `rolldown`, `tsc` (`typescript`), `vite` and `vitest`.
+
+A name counts as npm links it (its `path.basename`, so `node/` and `node:` are
+`node`), as macOS finds it (Unicode case folding: `Node` and `ſh`, with a long
+s, are found for `node` and `sh`), and without a Windows launcher's extension.
+Every name an entry goes by must be an owner: the one the lockfile records
+and the folder npm installed it in, so neither an alias's borrowed folder
+(`"eslint": "npm:other@1"` sits at `node_modules/eslint`) nor a git dependency
+that calls itself `eslint` in another folder passes; a genuine package under
+another folder passes once that folder is listed too. CI runs the check with
+`node` as its own step (`node scripts/commands.mjs` in `frontend/`), right
+after `npm ci --ignore-scripts` and before any npm or npx step: npm starts
+every script through `sh` on a `PATH` with `node_modules/.bin` first, so a
+package installing `sh` could blank a check that ran under npm. A change to
+the owners file is a reviewed decision; the merge job never merges it, and it
+holds any update that adds or changes a command a package installs.
 
 ## Known gaps
 

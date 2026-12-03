@@ -344,10 +344,34 @@ only frontend npm and backend pip branches.
   that leaves to a person (ADR 0002); GHSA-mcj4-mphf-j9ff is a path
   traversal. Green: 367.
 
+## Commands packages install (2026-12-03, branch `chore/bin-shadowing`)
+
+The bypass review's sweep across the npm repositories, ported with all of
+its later rounds: npm links each package's `bin` into `node_modules/.bin`,
+first on `PATH` for every npm script, so a dependency whose only feature is
+`bin: { node: "shim.sh" }` runs in Node's place in `npm run build`, in CI
+and in the frontend image's build, with no install script.
+
+- `frontend/scripts/lib/commands.mjs`: every tracked lockfile's entries, at
+  any depth; `node`, the package managers, shells, `env`, `git` and Python
+  fail, and `eslint`, `rolldown`, `tsc`, `vite` and `vitest` fail from any
+  package but their owner in `frontend/scripts/command-owners.json`. Names
+  are read as npm links them (`path.basename`) and as macOS finds them
+  (Unicode case folding), without a Windows launcher's extension; every name
+  an entry goes by, its recorded name and its folder, must be an owner.
+- CI runs it as `node scripts/commands.mjs` in `frontend/`, its own step
+  right after `npm ci --ignore-scripts`, before npm can run anything (npm
+  starts every script through `sh`, which a package could shadow).
+- The merge job holds an update that adds or changes a `bin`, "(a new or
+  changed command)", and the summary names it. Re-pinned.
+- Tests first: red, the command tests could not load the module and 4
+  workflow tests failed (3 passed); green, 341 workflow tests and the
+  frontend's 60.
+
 ## Next
 
-- #85 (the reviewers' residuals) merged as `1fc7fbe`. This pull request
-  is in review; then #86 (the command check), rebased onto main and
-  re-pinned on a fresh branch, since both change the merge job's pin.
+- #85 (the reviewers' residuals) merged as `1fc7fbe`, and #88 (Compose's
+  PostgreSQL) as `94663ba`. This pull request is the command check (#86)
+  rebased onto main on a fresh branch, with the merge job re-pinned.
 - Stale branches from merged or closed pull requests remain on GitHub; the
   maintainers decide whether to delete them.
