@@ -514,9 +514,10 @@ jobs:
       # Nothing of a package runs when it is installed: CI, the audit and the
       # image install wheels only, and the action pins job installs a lock of
       # its own, which this job never merges. A lock line that is not a pin, a
-      # hash or a note (an environment marker, an index option), a lock that
-      # pins nothing, or a commit or lock that cannot be read fails the step,
-      # and the merge with it.
+      # hash or a note (an environment marker, an index option), a line with a
+      # break pip's splitlines() splits on and jq does not (\r mid-line, \v, \f,
+      # \x1c to \x1e, \x85, U+2028, U+2029), a lock that pins nothing, or a
+      # commit or lock that cannot be read fails the step, and the merge with it.
       - name: Find indirect Python updates, which the daily run takes
         id: python
         if: startsWith(github.head_ref, 'dependabot/pip/backend/')
@@ -546,7 +547,9 @@ jobs:
             def pins:
               if type != "string" then error("a lock could not be read") else . end
               | reduce (split("\n")[] | sub("\r$"; "")) as $line ({pins: {}, at: null, note: false};
-                  if ($line | test("^[A-Za-z0-9]")) then
+                  if ($line | test("[\r\u000b\u000c\u001c-\u001e\u0085\u2028\u2029]")) then
+                    error("a line that splitlines() reads as two: \($line | shown)")
+                  elif ($line | test("^[A-Za-z0-9]")) then
                     (($line | capture("^(?<name>[A-Za-z0-9][A-Za-z0-9._-]*)==(?<version>[A-Za-z0-9.!+_-]+)( \\\\)?$"))
                       // error("not a pin: \($line | shown)")) as $pin
                     | ($pin.name | normal) as $name
