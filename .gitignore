@@ -45,10 +45,12 @@ backups/
 .DS_Store
 Thumbs.db
 
-# Local assistant and tool state
+# Local assistant and tool state. The progress record is the one shared file:
+# it is public, so it holds nothing private (backend/tests/test_release_hygiene.py).
 .superpowers/
 CLAUDE.local.md
-.claude/context/
+.claude/context/*
+!.claude/context/progress.md
 .claude/settings.local.json
 
 # Screenshots (generated, not source) — except docs/screenshots/ which

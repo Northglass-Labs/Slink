@@ -250,10 +250,12 @@ Frontend:
 
 ```bash
 cd frontend
-npm ci
+npm ci --ignore-scripts   # nothing needs an install script (CONTRIBUTING.md)
 npm run dev      # Vite dev server (proxies /api to the backend container)
 npm run build
 ```
+
+How dependency updates, audits and releases work is in [docs/DELIVERY.md](docs/DELIVERY.md).
 
 Database migrations run automatically when the api container starts (see `backend/entrypoint.sh`), so a normal `docker compose up` needs no manual step. To author a new migration:
 
@@ -337,6 +339,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, the collector plug
 - **Operations:** hash-locked dependencies, digest-pinned container bases, fail-closed deployment manifests, non-root read-only runtimes, and client-encrypted backups.
 - **Fix:** the API entrypoint now applies migrations before startup, so clean Compose and Kustomize deployments have one migration owner and no first-boot race.
 - **Docs:** deployment assumptions, limitations, supported collectors, and private vulnerability reporting are documented for public release.
+- **Maintenance:** daily grouped Dependabot updates after a three-day cooldown, a CI job that merges passing patch and minor frontend updates, a daily audit of the npm packages, both Python locks and both images, action pins checked against their tags and GitHub's advisories, and a check that the Python hash locks match `requirements*.txt` (they had drifted; the backend now runs the versions it declares).
 
 ---
 
