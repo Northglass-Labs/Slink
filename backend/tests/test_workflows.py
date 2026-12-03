@@ -281,6 +281,11 @@ def test_the_commands_check_runs_with_node_right_after_the_install_and_before_np
     install = runs.index("npm ci --ignore-scripts")
     assert runs[install + 1] == "node scripts/commands.mjs"
     assert [run for run in runs[:install] if re.search(r"(^|[\s;&|(])(npm|npx)(\s|$)", run)] == []
+    # The bypass review's last round: the step itself is pinned, the very next one after the install, so nothing skips it
+    # (if, continue-on-error), changes how it runs (shell, env) or runs between the two (a uses: step).
+    steps = job_of(flows, "ci.yml", "frontend")["steps"]
+    at = next(i for i, candidate in enumerate(steps) if candidate.get("run") == "npm ci --ignore-scripts")
+    assert steps[at + 1] == {"name": "Check the commands packages install", "working-directory": "frontend", "run": "node scripts/commands.mjs"}
 
 
 # pip-audit in an environment of its own, from its own lock, reading the requirement files alone.
