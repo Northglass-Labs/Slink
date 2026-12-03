@@ -7,13 +7,13 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { test } from "vitest";
+import { dirname, join } from "node:path";
+import { expect, test } from "vitest";
 import { SHADOWING, checkRepository, commandName, shadowingCommands } from "../lib/commands.mjs";
 
-const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
-const read = (path) => readFileSync(join(ROOT, path), "utf8");
+// The repository, from the running test file's own path (import.meta.url is not a file address in this environment).
+const root = () => join(dirname(expect.getState().testPath), "..", "..", "..");
+const read = (path) => readFileSync(join(root(), path), "utf8");
 const owners = () => JSON.parse(read("frontend/scripts/command-owners.json")).commands;
 const lock = (packages) => ({ lockfileVersion: 3, packages: { "": { name: "app", version: "1.0.0" }, ...packages } });
 
@@ -99,7 +99,7 @@ test("checks every lockfile Git tracks, and its command-line entry passes this r
   writeFileSync(join(repository, "untracked-package-lock.json"), JSON.stringify(lock({ "node_modules/x": { version: "1.0.0", bin: { node: "x" } } })));
   git("add", "scripts/command-owners.json", "package-lock.json", "tools/package-lock.json");
   assert.deepEqual(checkRepository(repository, "scripts/command-owners.json"), ['tools/package-lock.json: node_modules/innocent (innocent) installs "ſh", which shadows sh']);
-  const run = spawnSync(process.execPath, [join(ROOT, "frontend/scripts/commands.mjs")], { cwd: join(ROOT, "frontend"), encoding: "utf8" });
+  const run = spawnSync(process.execPath, [join(root(), "frontend/scripts/commands.mjs")], { cwd: join(root(), "frontend"), encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
 });
 
