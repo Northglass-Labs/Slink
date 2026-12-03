@@ -25,15 +25,28 @@ advisory past its expiry is a warning, not a problem.
             network error, four tries at most, every request of a run sharing
             one budget of 6 min; giving up, the check fails closed.
 
+  --print   Every job held to a pin, with its digest as the workflows now
+            stand, for a person to review and pin; none while any rule is
+            broken, so a re-pin cannot bless what the rules refuse.
+
+Jobs that can see a secret (an environment, or any mention of `secrets`) are
+pinned whole in the pins' "jobs" by the SHA-256 of the job as parsed and of
+its workflow's on, env, defaults, permissions and concurrency, with each
+action's commit left out; so is the action-tags job. A changed job fails until
+a person reviews it and pins it again. docker/build-push-action is never given
+an input that carries a secret, an SSH agent or a value into the image build.
+
 Ported from the maintainers' application template, whose reviews found the
-cases its tests hold (backend/tests/test_workflow_pins.py). Left out: its pins
-of whole jobs and its allow-list for jobs that can see a deploy secret, since
-no job here can; backend/tests/test_workflows.py holds the release workflow to
-running no package code instead.
+cases its tests hold (backend/tests/test_workflow_pins.py). Left out: its
+allow-list of what a job that can see a secret may run; here the release jobs
+run only actions and the runner's own programs, and
+backend/tests/test_workflows.py holds them to running no package manager or
+interpreter.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -42,7 +55,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -58,7 +71,7 @@ PINS_FILE = ".github/workflow-pins.json"
 # readers GitHub's tools use, so a comment to one is a key to another; also a
 # byte-order mark past the start, every other control character but tab, LF and
 # CR, and a CR that no LF follows.
-STRAY = re.compile("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f  ]|\r(?!\n)|(?<!^)﻿")
+STRAY = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]|\r(?!\n)|(?<!^)\ufeff")
 
 PINNED_ACTION = re.compile(r"^([\w.-]+/[\w.-]+(?:/[\w.-]+)*)@([0-9a-f]{40})$", re.ASCII)
 VERSION = re.compile(r"^v\d+\.\d+\.\d+$", re.ASCII)
@@ -74,6 +87,7 @@ GITHUB_API_BUDGET_S = 6 * 60
 GITHUB_API_TIMEOUT_S = 30
 
 GHSA = re.compile(r"^GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}$")
+DIGEST = re.compile(r"[0-9a-f]{64}")
 DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
 ACCEPTED_DAYS = 30
 MALWARE = re.compile(r"\bmalware\b", re.IGNORECASE)
@@ -100,6 +114,8 @@ class Pins:
     actions: list
     minimums: dict
     accepted_advisories: object
+    # "<file> <job>" to the SHA-256 of the job as a person reviewed it (`job_digest`).
+    jobs: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -211,7 +227,7 @@ def _parse(text: str):
             ],
             [],
         )
-    source = text[1:] if text.startswith("﻿") else text
+    source = text[1:] if text.startswith("\ufeff") else text
     try:
         events = list(yaml.parse(source, Loader=yaml.SafeLoader))
     except yaml.YAMLError as error:
@@ -278,15 +294,30 @@ def read_workflows(root: Path) -> list:
 
 def read_pins(root: Path) -> Pins:
     data = json.loads((Path(root) / PINS_FILE).read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or set(data) != {"actions", "acceptedAdvisories"} or not isinstance(data["actions"], list):
-        raise ValueError(f'{PINS_FILE} must hold "actions" (a list of {{ action, minimum }}) and "acceptedAdvisories", and nothing else')
+    if (
+        not isinstance(data, dict)
+        or not {"actions", "acceptedAdvisories"} <= set(data) <= {"actions", "acceptedAdvisories", "jobs"}
+        or not isinstance(data["actions"], list)
+        or not isinstance(data.get("jobs", []), list)
+    ):
+        raise ValueError(
+            f'{PINS_FILE} must hold "actions" (a list of {{ action, minimum }}), "acceptedAdvisories" and "jobs" '
+            "(a list of { job, digest }), and nothing else"
+        )
+    jobs = {}
+    for entry in data.get("jobs", []):
+        if not isinstance(entry, dict) or set(entry) != {"job", "digest"} or not isinstance(entry["job"], str) or not DIGEST.fullmatch(str(entry["digest"])):
+            raise ValueError(f"{PINS_FILE}: each job is {{ job, digest }}, the job as \"<file> <job>\" and its SHA-256 in hex: {json.dumps(entry)}")
+        if entry["job"] in jobs:
+            raise ValueError(f"{PINS_FILE}: {entry['job']} is pinned twice")
+        jobs[entry["job"]] = entry["digest"]
     actions, minimums = [], {}
     for entry in data["actions"]:
         if not isinstance(entry, dict) or set(entry) != {"action", "minimum"} or not all(isinstance(entry[key], str) for key in entry):
             raise ValueError(f"{PINS_FILE}: each action is {{ action, minimum }}, both text: {json.dumps(entry)}")
         actions.append(entry["action"])
         minimums[entry["action"]] = entry["minimum"]
-    return Pins(actions=actions, minimums=minimums, accepted_advisories=data["acceptedAdvisories"])
+    return Pins(actions=actions, minimums=minimums, accepted_advisories=data["acceptedAdvisories"], jobs=jobs)
 
 
 # --- The rule, offline ----------------------------------------------------------------------------------------------
@@ -326,9 +357,9 @@ def action_pin_problems(workflows, actions, minimums) -> list:
     for workflow in workflows:
         for use in workflow.uses:
             value = use.value.strip()
-            if LOCAL_WORKFLOW.match(value):
+            if LOCAL_WORKFLOW.fullmatch(value):
                 continue
-            pinned = PINNED_ACTION.match(value)
+            pinned = PINNED_ACTION.fullmatch(value)
             if not pinned:
                 problems.append(
                     f"{workflow.name}: it uses {json.dumps(use.value)}, which is not an action pinned to a commit "
@@ -342,7 +373,7 @@ def action_pin_problems(workflows, actions, minimums) -> list:
                     f'({PINS_FILE}, "actions": {", ".join(actions) or "none"})'
                 )
             comment = use.comment
-            if not VERSION.match(comment):
+            if not VERSION.fullmatch(comment):
                 had = f"the comment {json.dumps('# ' + comment)}" if comment else "no comment"
                 problems.append(
                     f"{workflow.name}: its {action}@{sha} has {had}, where it names its full version (# vX.Y.Z), "
@@ -350,7 +381,7 @@ def action_pin_problems(workflows, actions, minimums) -> list:
                 )
                 continue
             minimum = minimums.get(action)
-            if minimum is None or not VERSION.match(minimum):
+            if minimum is None or not VERSION.fullmatch(minimum):
                 what = "no minimum version" if minimum is None else f"the minimum {json.dumps(minimum)}, not a full version (vX.Y.Z),"
                 problems.append(
                     f"{workflow.name}: {action} has {what} in {PINS_FILE}: each action has one, at or below the version "
@@ -370,10 +401,123 @@ def action_pin_problems(workflows, actions, minimums) -> list:
     return problems
 
 
+# --- Jobs that can see a secret, pinned whole (template ADR-012) ---------------------------------------------------
+
+# The keys of a workflow that reach every job: what runs it, and what each job starts with.
+WORKFLOW_KEYS = ("on", "env", "defaults", "permissions", "concurrency")
+
+# Inputs of docker/build-push-action that carry a secret, an SSH agent or a value into the image build. The review
+# of #70 passed the publishing job's token into the build with `secrets:` and a RUN --mount=type=secret, and every
+# check passed. No workflow here needs any of them. GitHub reads an action's inputs in any letter case.
+REFUSED_BUILD_INPUTS = ("secrets", "secret-envs", "secret-files", "build-args", "ssh")
+
+SECRETS = re.compile(r"\bsecrets\b", re.IGNORECASE)
+
+
+def _canonical(value, key: str = "") -> str:
+    """A parsed value written as JSON with its keys sorted, and each action's commit written as `<sha>`: what a job's
+    digest is taken over. Dependabot moves an action's commit; CI's tag check holds it to its version."""
+    if key == "uses" and isinstance(value, str):
+        return json.dumps(re.sub(r"@[0-9a-f]{40}$", "@<sha>", value), ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ",".join(_canonical(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ",".join(f"{json.dumps(name, ensure_ascii=False)}:{_canonical(value[name], name)}" for name in sorted(value)) + "}"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def job_digest(workflow: Workflow, job_name: str) -> str:
+    """The digest a repository pins for a job: the SHA-256 (hex) of the job as parsed (every key, and every step with
+    all its keys) and of its workflow's `on`, `env`, `defaults`, `permissions` and `concurrency`, with each action's
+    commit left out. A comment, the order of keys and a quote change nothing; any value does."""
+    top = {key: workflow.value[key] for key in WORKFLOW_KEYS if key in workflow.value}
+    job = workflow.value.get("jobs", {}).get(job_name)
+    return hashlib.sha256(_canonical({"workflow": top, "job": job}).encode("utf-8")).hexdigest()
+
+
+def secret_jobs(workflows) -> list:
+    """Every job that can see a secret, with why: it declares an environment (whose secrets reach it), any value or
+    key of it names `secrets` in any letter case (after YAML has decoded its escapes: `secrets.X`, `toJSON(secrets)`,
+    `secrets: inherit`), or its workflow's env or defaults do. The job's own token (`github.token`) does not count:
+    every runner holds it, with the job's permissions."""
+    found = []
+    for workflow in workflows:
+        top = [text for key in ("env", "defaults") for text in _texts(workflow.value.get(key))]
+        for name, job in (workflow.value.get("jobs") or {}).items():
+            if not isinstance(job, dict):
+                continue
+            if "environment" in job:
+                found.append((workflow, name, "it declares an environment"))
+            elif any(SECRETS.search(text) for text in _texts(job)):
+                found.append((workflow, name, "it names secrets"))
+            elif any(SECRETS.search(text) for text in top):
+                found.append((workflow, name, "its workflow's env or defaults name secrets"))
+    return found
+
+
+def job_pin_problems(workflows, pins: Pins) -> list:
+    """Every job that can see a secret, and any other job the pins name (the tag check), held to its pin; and every pin
+    held to a job that exists."""
+    problems = []
+    jobs = {f"{workflow.name} {name}": (workflow, name) for workflow in workflows for name in (workflow.value.get("jobs") or {})}
+    must = {f"{workflow.name} {name}" for workflow, name, _ in secret_jobs(workflows)}
+    for where in sorted(must | set(pins.jobs)):
+        if where not in jobs:
+            problems.append(f"{where} is pinned in {PINS_FILE} (\"jobs\"), but there is no such job: remove the pin")
+            continue
+        digest = job_digest(*jobs[where])
+        pinned = pins.jobs.get(where)
+        if pinned is None:
+            problems.append(
+                f"{where}: it can see a secret and is not pinned. Such a job is reviewed whole, then pinned in {PINS_FILE} "
+                f"(\"jobs\") by its digest, now {digest}: python scripts/workflow_pins.py --print prints every pin once no "
+                "rule is broken"
+            )
+        elif pinned != digest:
+            problems.append(
+                f"{where}: it has changed since it was pinned (pinned {pinned}, now {digest}). Review the whole job, every "
+                "key of it and of its steps, and its workflow's on, env, defaults, permissions and concurrency, then pin "
+                f"it again in {PINS_FILE} (\"jobs\"): a change the maintainers approve (python scripts/workflow_pins.py "
+                "--print prints every pin once no rule is broken)"
+            )
+    return problems
+
+
+def build_input_problems(workflows) -> list:
+    problems = []
+    for workflow in workflows:
+        for name, job in (workflow.value.get("jobs") or {}).items():
+            steps = job.get("steps") if isinstance(job, dict) else None
+            for index, step in enumerate(steps if isinstance(steps, list) else []):
+                if not isinstance(step, dict) or not str(step.get("uses", "")).strip().startswith("docker/build-push-action@"):
+                    continue
+                given = step.get("with") if isinstance(step.get("with"), dict) else {}
+                for key in sorted(given):
+                    if str(key).lower() in REFUSED_BUILD_INPUTS:
+                        problems.append(
+                            f"{workflow.name} {name}, step {index + 1}: docker/build-push-action is given `{key}`, which "
+                            "carries a secret, an SSH agent or a value into the image build; no workflow here needs it"
+                        )
+    return problems
+
+
+def printable_pins(workflows, pins: Pins):
+    """(problems, jobs): every job held to a pin, with its digest as the workflows now stand, for a person to review and
+    pin; none at all while any rule is broken, whose problems are given instead. A re-pin can bless a change a person
+    reviewed, never one the rules refuse."""
+    names = {f"{workflow.name} {name}": (workflow, name) for workflow in workflows for name in (workflow.value.get("jobs") or {})}
+    wanted = {f"{workflow.name} {name}" for workflow, name, _ in secret_jobs(workflows)} | {where for where in pins.jobs if where in names}
+    jobs = {where: job_digest(*names[where]) for where in sorted(wanted)}
+    problems = workflow_problems(workflows, Pins(pins.actions, pins.minimums, pins.accepted_advisories, jobs))
+    return (problems, {}) if problems else ([], jobs)
+
+
 def workflow_problems(workflows, pins: Pins, today: str | None = None) -> list:
     problems = [problem for workflow in workflows for problem in workflow.problems]
     problems += action_pin_problems(workflows, pins.actions, pins.minimums)
     problems += accepted_advisory_problems(pins.accepted_advisories, pins.actions, today)
+    problems += job_pin_problems(workflows, pins)
+    problems += build_input_problems(workflows)
     for workflow in workflows:
         if any("ACTIONS_ALLOW_UNSECURE_COMMANDS" in text.upper() for text in _texts(workflow.value)):
             problems.append(f"{workflow.name}: it names ACTIONS_ALLOW_UNSECURE_COMMANDS, which lets a step's output set any later step's env and PATH")
@@ -390,8 +534,8 @@ def action_refs(workflows) -> list:
     refs = {}
     for workflow in workflows:
         for use in workflow.uses:
-            pinned = PINNED_ACTION.match(use.value.strip())
-            if pinned and VERSION.match(use.comment):
+            pinned = PINNED_ACTION.fullmatch(use.value.strip())
+            if pinned and VERSION.fullmatch(use.comment):
                 ref = ActionRef(action=pinned.group(1), sha=pinned.group(2), version=use.comment)
                 refs[f"{ref.action}@{ref.sha} # {ref.version}"] = ref
     return sorted(refs.values(), key=lambda ref: (ref.action, ref.version))
@@ -401,7 +545,7 @@ def action_refs(workflows) -> list:
 
 
 def _day_number(value):
-    if not isinstance(value, str) or not DAY.match(value):
+    if not isinstance(value, str) or not DAY.fullmatch(value):
         return None
     try:
         return date.fromisoformat(value).toordinal()
@@ -419,7 +563,7 @@ def _entry_problem(entry, actions, today: int) -> str:
     extra = [key for key in entry if key not in ENTRY_KEYS]
     approved = _day_number(entry.get("approved"))
     expires = _day_number(entry.get("expires"))
-    if not (isinstance(entry.get("advisory"), str) and GHSA.match(entry["advisory"])):
+    if not (isinstance(entry.get("advisory"), str) and GHSA.fullmatch(entry["advisory"])):
         return "names no GitHub advisory (GHSA-xxxx-xxxx-xxxx)"
     if not isinstance(entry.get("action"), str) or entry["action"] not in actions:
         return "names an action not on this repository's list"
@@ -539,7 +683,8 @@ def action_advisory_problems(refs, api, accepted=None, today: str | None = None)
                     if advisory.get("withdrawn_at") is not None:
                         continue
                     ghsa, severity = advisory.get("ghsa_id"), advisory.get("severity")
-                    if kind == "malware":
+                    # Malware by the kind asked for, or by the advisory's own kind, whatever was asked (template #25).
+                    if kind == "malware" or advisory.get("type") == "malware":
                         problems.append(
                             f"{where}: GitHub's advisory database has {ghsa} ({severity}, malware) for {pinned}: "
                             f"{first_line(advisory.get('summary'))}. The pinned commit itself is hostile: pin another commit. "
@@ -715,11 +860,19 @@ def _fail(problems) -> int:
 def main(argv=None, root: Path = ROOT) -> int:
     argv = sys.argv[1:] if argv is None else argv
     try:
-        if len(argv) > 1 or (argv and argv[0] != "--online"):
-            raise ValueError("Usage: python scripts/workflow_pins.py [--online]")
+        if len(argv) > 1 or (argv and argv[0] not in ("--online", "--print")):
+            raise ValueError("Usage: python scripts/workflow_pins.py [--online | --print]")
         online = argv == ["--online"]
         workflows = read_workflows(root)
         pins = read_pins(root)
+        if argv == ["--print"]:
+            # Every pin, as the workflows now stand, for a person to review and write into the pins: none while any
+            # rule is broken. It writes nothing; pinning again is a change the maintainers approve.
+            problems, jobs = printable_pins(workflows, pins)
+            if problems:
+                return _fail(problems)
+            print(json.dumps({"ok": True, "jobs": [{"job": where, "digest": digest} for where, digest in jobs.items()]}))
+            return 0
         problems = workflow_problems(workflows, pins)
         refs = action_refs(workflows)
         warnings = accepted_advisory_warnings(pins.accepted_advisories, pins.actions)

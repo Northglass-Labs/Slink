@@ -41,5 +41,23 @@
       "minimum": "v3.0.4"
     }
   ],
-  "acceptedAdvisories": []
+  "acceptedAdvisories": [],
+  "jobs": [
+    {
+      "job": "ci.yml action-tags",
+      "digest": "30dd976c70d429546981190e76deb27872ec726ed3d7a599ad9ed8c79bdef3a7"
+    },
+    {
+      "job": "release.yml build-and-publish",
+      "digest": "88363a67ff041da7e15b6a4e120940da23470afd6fe3a2698e10b1ca54094f15"
+    },
+    {
+      "job": "release.yml github-release",
+      "digest": "b670bcf638be9682d40fa28712ef692b39c30d6e80f23c04d07a19fe0ad90195"
+    },
+    {
+      "job": "release.yml verify-source",
+      "digest": "9f3301220d833dbffa437906d7a6dcf1d0f4f868ff9fe291f8f29da8073f6ab4"
+    }
+  ]
 }
