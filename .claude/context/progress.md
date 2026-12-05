@@ -4,7 +4,39 @@ This is the project's handoff record: the active objective, what is done, the
 decisions behind it, how it was checked, and what comes next. It is public, so
 it names no private paths, people's addresses or machines.
 
-## Active objective (2026-12-02)
+## Where things stand (2026-12-05)
+
+- `main` is at `73b26f3` (#91, the minimatch 11.0.10 fix). CI on `main`
+  passed, and the daily Audit workflow passed on 2026-12-05.
+- Nothing is deployed from this repository: the maintainers run no copy.
+  No version tag, GitHub release or GHCR image exists yet; the release
+  workflow publishes images only when a `v*.*.*` tag is pushed.
+- Merged since the automation baseline (#70): the base-image refresh, the
+  pip-compile locks (ADR 0002), the review residuals (#85), Compose's
+  PostgreSQL 16 pin (#88), the command check (#89) and the minimatch fix
+  (#91).
+- Open, the owner's: the release environment's required reviewer and
+  `v*.*.*` deployment rule, and the protected `v*` tag ruleset (open since
+  2026-12-02; see `docs/DELIVERY.md`, "The owner's steps for the release,
+  once"). Until they are set, anyone who can push a `v*.*.*` tag can publish
+  images, so the first tag waits for them.
+- Open, held for review: Dependabot pull requests #72, #73, #82, #87 and #90
+  (check `gh pr list` for the current set). The daily maintenance run that
+  would handle `daily-run` updates is not active yet, so they accumulate.
+- Open, for one later sweep pull request: a lockfile named like
+  `package-lock.json` in another letter case, and a job- or workflow-level
+  `env` or `defaults` that changes how the command check runs (see
+  "Commands packages install" below).
+- Stale branches from merged or closed pull requests remain on GitHub; the
+  maintainers decide whether to delete them.
+
+## History
+
+Everything below is the record as it stood when each piece landed. Its
+"Active objective" and "Next" sections are finished work, kept for the
+reasoning.
+
+## Active objective (2026-12-02, done: merged as #70)
 
 Bring the repository onto the automation baseline, on branch
 `chore/automation-baseline`, in one pull request:
@@ -380,7 +412,7 @@ and in the frontend image's build, with no install script.
     that would change how the check step runs without touching the step
     itself.
 
-## Next
+## Next (as of 2026-12-03, done)
 
 - #85 (the reviewers' residuals) merged as `1fc7fbe`, and #88 (Compose's
   PostgreSQL) as `94663ba`. This pull request is the command check (#86)

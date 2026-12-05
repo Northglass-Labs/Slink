@@ -85,7 +85,7 @@ To release:
    `git diff <last tag>..main -- frontend/package.json frontend/package-lock.json backend/requirements.in backend/requirements-dev.in backend/requirements.txt backend/requirements-dev.txt frontend/Dockerfile backend/Dockerfile`.
 3. Push the tag from an up-to-date `main`.
 
-### The owner's steps for the release, once
+### The owner's steps for the release, once (open since 2026-12-02)
 
 These are repository settings, so they are the owner's. Until they are done,
 anyone who can push a `v*.*.*` tag can publish images:
@@ -172,7 +172,7 @@ tree CI passed, and the daily audit runs on `main` the next morning.
 | Dockerfile or Compose images | CI builds the images but never runs them, and of Compose it starts only the database | Review; run the Audit workflow on the branch (Actions, "Run workflow") to scan the images; merge |
 | The images the workflows and manifests run (`/.github/images`) | CI fails it until every workflow and manifest names the proposed tag and digest ("Images the workflows run", below) | Read the release notes; move each reference; re-pin the release job; merge |
 | GitHub Actions | The merge job runs the pull request's own copy of the workflow | Review the action's changes; the Action pins job checks the new tag and its advisories |
-| Labelled `daily-run` | It moves the build toolchain, what that runs, a new or changed command, an indirect package (npm or Python), or a file beside its package files | The maintainers' daily maintenance run, or a person, reviews the lock diff and merges |
+| Labelled `daily-run` | It moves the build toolchain, what that runs, a new or changed command, an indirect package (npm or Python), or a file beside its package files | The maintainers' daily maintenance run, or a person, reviews the lock diff and merges. That run is not active yet, so held updates accumulate until it runs or a person acts |
 | Majors, below 1.0, maintainers changed, description cut short | Each needs reading | Review and merge |
 
 When the merge job's summary says `main` moved since the checks ran, comment

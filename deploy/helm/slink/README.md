@@ -8,7 +8,7 @@ credentials from values.
 
 - Kubernetes 1.25+
 - Helm 3.10+
-- published Slink API and frontend image digests
+- Slink API and frontend image digests (no release is published yet; build and push your own, see [Images before the first release](../../../docs/DEPLOYMENT.md#images-before-the-first-release))
 - an ingress controller when `ingress.enabled=true`
 - PostgreSQL 16, either managed externally or through the optional subchart
 - a default StorageClass, an existing archive claim, or archive persistence

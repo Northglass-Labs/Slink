@@ -17,7 +17,8 @@ rest of the repository.
   migrations, and the pull-request checklist.
 - [`docs/DELIVERY.md`](docs/DELIVERY.md): the checks on every pull request,
   dependency updates and what merges by itself, the audits, action pins, and
-  releases.
+  releases. Updates labelled `daily-run` wait there for the maintainers' daily
+  run, which is not active yet.
 - [`.claude/context/progress.md`](.claude/context/progress.md): the active
   objective, decisions and next step. Keep it current while you work.
 - [`docs/adr/`](docs/adr/): the decisions behind the above.
