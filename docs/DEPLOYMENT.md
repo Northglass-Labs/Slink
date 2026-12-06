@@ -55,6 +55,28 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml exec api \
 
 The command prompts twice for the password.
 
+## Images before the first release
+
+No version tag, GitHub release or GHCR image exists yet: the release workflow
+publishes `ghcr.io/northglass-labs/slink-api` and `slink-frontend` only when a
+`v*.*.*` tag is pushed. Until then the Helm and Kustomize paths below need
+images you build from source:
+
+```bash
+docker build -t REGISTRY/slink-api:TAG backend
+docker build -t REGISTRY/slink-frontend:TAG frontend
+docker push REGISTRY/slink-api:TAG
+docker push REGISTRY/slink-frontend:TAG
+```
+
+Take each pushed image's `sha256:` digest from your registry. For Helm, set
+`image.registry`, `api.image.repository`, `frontend.image.repository` and the
+two `image.digest` values to match. For Kustomize, change the `images:` entries
+in `deploy/k8s/kustomization.yaml` and the image references in
+`deploy/k8s/deployment-api.yaml` and `deployment-frontend.yaml`, which name a
+`v0.1.0` tag that has not been published. Docker Compose builds from source
+already (`up -d --build`).
+
 ## Helm
 
 The chart requires an out-of-band application Secret and immutable `sha256:`
@@ -136,6 +158,6 @@ dashboard is documented in [`docs/grafana/README.md`](grafana/README.md).
 - [ ] Only the intended TLS ingress is publicly reachable.
 - [ ] Forwarding headers are trusted only from the direct proxy.
 - [ ] Application/provider/database credentials live outside Git and Helm values.
-- [ ] Release images are selected by verified digest where supported.
+- [ ] Images are selected by verified digest where supported (release images once a release exists; otherwise your own build).
 - [ ] `/metrics` is private.
 - [ ] An encrypted backup and isolated restore have both been verified.

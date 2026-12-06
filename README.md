@@ -12,11 +12,11 @@ Slink watches ransomware leak sites and OSINT feeds for the names you care about
 
 <p align="center"><sub>A <a href="https://northglass.io">Northglass Labs</a> product — small tools, built well.</sub></p>
 
-> **Status: Beta.** Slink runs in production and the core loop — collect, match, dedupe, score, alert — is stable, but the project is young. Honest limitations, up front:
+> **Status: Beta.** The core loop — collect, match, dedupe, score, alert — is built and tested, but the project is young. The maintainers run no hosted or production copy: you self-host Slink, and no release has been tagged yet. Honest limitations, up front:
 >
 > - **Single-tenant by design.** One team, one deployment. See the JWT trade-off in [Security posture](#security-posture) before considering anything multi-tenant.
 > - **Matching is exact.** Keywords match on word boundaries (or substring, for dotted/hyphenated terms like domains), case-insensitive. No fuzzy matching, no regex patterns — a leak-site post that misspells your brand won't match.
-> - **12 collectors shipped**, more designed but not built ([roadmap below](#roadmap-collectors-not-yet-shipped)). API and schema may still change between releases; migrations run automatically, but read the [changelog](#changelog) before upgrading.
+> - **12 collectors shipped**, more designed but not built ([roadmap below](#roadmap-collectors-not-yet-shipped)). API and schema may still change between releases; migrations run automatically, but read the [changelog](#changelog) before upgrading. No release or published container image exists yet; see [Deployment](docs/DEPLOYMENT.md#images-before-the-first-release).
 >
 > Something broken or missing? [Open an issue](https://github.com/Northglass-Labs/Slink/issues).
 
@@ -334,6 +334,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, the collector plug
 ## Changelog
 
 ### Unreleased
+
+No version has been tagged and no GitHub release or GHCR image exists yet. Everything below is on `main`; a tag `v*.*.*` will publish the first images.
 
 - **Security:** explicit production guards, rotating refresh sessions, trusted-proxy rate limiting, DNS-pinned HTTPS webhooks, bounded AI output, and sensitive-log redaction.
 - **Operations:** hash-locked dependencies, digest-pinned container bases, fail-closed deployment manifests, non-root read-only runtimes, and client-encrypted backups.
