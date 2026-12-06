@@ -70,8 +70,8 @@ docker push REGISTRY/slink-frontend:TAG
 ```
 
 Take each pushed image's `sha256:` digest from your registry. For Helm, set
-`image.registry`, `api.image.repository`, `frontend.image.repository` and the
-two `image.digest` values to match. For Kustomize, change the `images:` entries
+`image.registry`, `api.image.repository`, `frontend.image.repository`,
+`api.image.digest` and `frontend.image.digest` to match. For Kustomize, change the `images:` entries
 in `deploy/k8s/kustomization.yaml` and the image references in
 `deploy/k8s/deployment-api.yaml` and `deployment-frontend.yaml`, which name a
 `v0.1.0` tag that has not been published. Docker Compose builds from source
