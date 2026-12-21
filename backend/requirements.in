@@ -1,7 +1,7 @@
-fastapi==0.165.0
+fastapi==0.168.3
 anyio>=4.16.0,<5          # TLS hostname and subprocess security fixes
 starlette>=1.10.0         # CVE-2024-47874, CVE-2025-54121 fixed in 0.47.2
-uvicorn[standard]==0.54.0
+uvicorn[standard]==0.58.0
 sqlalchemy[asyncio]==2.1.10
 asyncpg==0.32.0
 alembic==1.20.1
@@ -11,7 +11,7 @@ PyJWT==2.15.1               # current security-fixed release; Slink permits HS25
 bcrypt>=4.0.0
 httpx==0.28.1            # app uses the stable AsyncClient API
 httpcore==1.0.9          # direct dependency for DNS-pinned webhook transport
-python-multipart==0.0.34  # CVE-2024-53981, CVE-2026-24486 fixed; bumped to 0.0.31 for latest fixes
+python-multipart==0.0.36  # CVE-2024-53981, CVE-2026-24486 fixed; bumped to 0.0.31 for latest fixes
 slowapi==0.1.10            # Rate limiting for brute-force protection on /api/auth/login
 prometheus-fastapi-instrumentator>=8.1.0
 structlog>=26.1.0
